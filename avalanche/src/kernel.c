@@ -5,7 +5,10 @@
 #include "nvme_health.h"
 #include "package.h"
 #include "rtw8821cu.h"
+#include "brcm_usb.h"
+#include "brcm_wifi.h"
 #include "system.h"
+#include "usb.h"
 #define PAGES PHYSICAL_PAGES
 #define PAGE 4096u
 static inline void outb(uint16_t p, uint8_t v) {
@@ -481,6 +484,7 @@ void console_size(uint16_t *r, uint16_t *c) {
 }
 char console_input(void) {
   for (;;) {
+    xhci_service_ports();
     net_poll();
     user_poll();
     char c = user_tty_getchar();
@@ -560,7 +564,21 @@ static void command(char *line) {
   if (!*cmd)
     return;
   if(eq(cmd,"netdiag")) {net_diagnostics();return;}
-  if(eq(cmd,"wifi")) {rtw8821cu_command(rest);return;}
+  if (eq(cmd, "wifi")) {
+    const char *operation = rest;
+    while (*operation == ' ') operation++;
+    if (operation[0] == 'r' && operation[1] == 't' && operation[2] == 'l' &&
+        (!operation[3] || operation[3] == ' ')) {
+      rtw8821cu_command(operation + 3);
+      return;
+    }
+    if (!brcm_usb_attached() && (!*operation || eq(operation, "status") ||
+                                 eq(operation, "init") || eq(operation, "off")))
+      rtw8821cu_command(operation);
+    else
+      brcm_wifi_command(operation);
+    return;
+  }
   if(eq(cmd,"netprofile")) {net_service_command(rest);return;}
   if(eq(cmd,"route")) {route_command(rest);return;}
   if(eq(cmd,"sandbox")) {sandbox_command(rest);return;}
@@ -698,7 +716,8 @@ static void command(char *line) {
     console_write(
         "help version clear echo mem ticks date beep mouse devices display ps\n"
         "audio play PATH.wav stopaudio diskcrc DISK SECTOR firewall nvmehealth [DISK] sandbox\n"
-        "wifi status | wifi init | wifi off\n"
+        "wifi status | wifi scan | wifi list | wifi join <number> [key-file]\n"
+        "wifi disconnect | wifi off | wifi rtl [status|init|off]\n"
         "ls cat NAME write NAME TEXT rm NAME fs mount DISK\n"
         "ext4ls DISK /PATH  ext4cat DISK /PATH\n"
         "ext4read DISK /PATH OFFSET COUNT  - up to 4096 bytes\n"

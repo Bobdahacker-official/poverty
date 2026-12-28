@@ -98,18 +98,38 @@ System Monitor has live process and performance views, per-process CPU samples, 
 
 ## Networking
 
-`wifi status` reports attached RTL8811CU/RTL8821CU USB devices. `wifi init`
-requests the native MAC power sequence, reads the adapter's factory MAC and
-calibration map, and uploads the bundled RTL8821C firmware through USB and
-DDMA. `wifi off` powers the adapter down. `netdiag` includes the initialization
-stage and failing register. Radio configuration, scanning, association and
-WPA2 are still required before these adapters can carry network traffic.
-See [driver provenance](avalanche/vendor/rtw88/UPSTREAM.md) for the implementation
-and firmware redistribution terms.
+Native USB Wi-Fi targets Broadcom BCM43236B-family adapters on xHCI, including
+the Linksys AE2500 (`13b1:0039`) and Broadcom `0a5c:bd17` with revision 3
+silicon. Run these commands in the Magenta terminal or Avalanche console.
+
+```text
+wifi scan
+wifi list
+wifi join 1
+wifi status
+wifi disconnect
+```
+
+Use the row number from `wifi list`. For WPA2-Personal with CCMP, pass the path
+to a file holding the passphrase or a 64-digit hexadecimal PSK. For example,
+run `wifi join 1 /wifi-key.txt`. The command reads the key for this join and
+leaves the file in place. The firmware handles association and WPA2.
+Avalanche starts DHCP after the Wi-Fi link comes up and returns to the
+previous Ethernet adapter when the link closes. Run `netdiag` to check the
+active adapter and lease. [Driver and firmware sources](avalanche/vendor/brcmfmac/UPSTREAM.md).
+
+`make test-wifi` exercises the firmware transport and station state machine.
+`make test-wifi-qemu` uses a simulated Broadcom peer to test hot-plug,
+association and DHCP through the running kernel. It requires QEMU with USB
+redirection support.
+
+`wifi rtl status`, `wifi rtl init`, and `wifi rtl off` manage the separate
+RTL8811CU/RTL8821CU hardware bootstrap. That driver provides USB enumeration,
+power control, factory calibration reads, and firmware upload. [Realtek driver sources](avalanche/vendor/rtw88/UPSTREAM.md).
 
 Network can switch to a compatible USB CDC-ECM Ethernet adapter or tethering device connected through xHCI. Switching adapters starts a fresh IPv4 DHCP lease. USB tethering supplies Ethernet frames to Magenta and does not configure the tethering device's Wi-Fi.
 
-**Network → Bluetooth** lists nearby LE advertisements and supports outbound Classic Secure Simple Pairing with a compatible USB HCI controller. Put the peer in pairing mode and enter its Classic address, then respond to the confirmation prompt. Keys are retained for the current boot. **Music → Bluetooth Audio** streams pre-encoded, constant-format SBC files to a paired A2DP sink. The Bluetooth audio path does not encode WAV to SBC or implement headset microphone profiles.
+**Network → Bluetooth → Find Classic devices** discovers nearby Bluetooth Classic devices with a compatible USB HCI controller. Put the peer in pairing mode, choose **Pair** in its result row, and respond to the confirmation prompt. Manual Classic address entry remains available. The LE scan lists nearby advertisements separately. Pairing keys are retained for the current boot. **Music → Bluetooth Audio** streams pre-encoded, constant-format SBC files to a paired A2DP sink.
 
 Connections start with DHCP or a saved static profile. DHCP runs in the background and handles lease renewal, rebinding, expiry, and negative acknowledgements. Addresses and DNS servers come from the selected profile or DHCP server. `netdiag` shows the adapter, PCI IDs, link state, lease details, and live TCP connections.
 

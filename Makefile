@@ -4,7 +4,7 @@ MEMORY ?= 256
 EXT4_DISK ?= avalanche/build/ext4.img
 comma := ,
 EXT4_DRIVE = $(if $(EXT4_DISK),-drive file=$(EXT4_DISK)$(comma)format=raw$(comma)if=ide)
-.PHONY: all run ext4-image ext4-check test packages package sdk netsurf test-netsurf classicube test-classicube test-performance test-calculator test-network-core test-rge
+.PHONY: all run ext4-image ext4-check test packages package sdk netsurf test-netsurf classicube test-classicube test-performance test-calculator test-network-core test-rge test-wifi test-wifi-qemu test-bluetooth
 netsurf: all
 	python3 ports/netsurf/build.py
 classicube: all
@@ -44,6 +44,19 @@ test-network-core:
 	avalanche/build/test-ip-fragments
 	$(CC) -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iavalanche/include avalanche/tools/test-ip-stack.c avalanche/src/route.c avalanche/src/ip_fragment.c -o avalanche/build/test-ip-stack
 	avalanche/build/test-ip-stack
+test-wifi:
+	$(MAKE) -C avalanche build/brcm43236b_firmware.o
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-usb.c avalanche/src/brcm_usb.c avalanche/build/brcm43236b_firmware.o -o avalanche/build/test-brcm-usb
+	avalanche/build/test-brcm-usb
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-wifi.c avalanche/src/brcm_wifi.c -o avalanche/build/test-brcm-wifi
+	avalanche/build/test-brcm-wifi
+test-wifi-qemu:
+	$(MAKE) -C avalanche iso
+	QEMU=$(QEMU) python3 avalanche/tools/test-wifi-qemu.py
+test-bluetooth:
+	mkdir -p avalanche/build
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-discovery.c avalanche/src/bluetooth_discovery.c -o avalanche/build/test-bluetooth-discovery
+	avalanche/build/test-bluetooth-discovery
 test-calculator:
 	mkdir -p avalanche/build
 	$(CC) -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iavalanche/include avalanche/src/calculator.c avalanche/vendor/printf/printf.c avalanche/tools/test-calculator.c -o avalanche/build/test-calculator
@@ -59,6 +72,8 @@ test-performance:
 test:
 	$(MAKE) test-rge
 	$(MAKE) test-network-core
+	$(MAKE) test-wifi
+	$(MAKE) test-bluetooth
 	$(MAKE) test-calculator
 	$(MAKE) test-performance
 	$(MAKE) package

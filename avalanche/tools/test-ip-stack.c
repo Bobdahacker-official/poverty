@@ -5,6 +5,12 @@
 static uint32_t tick=100;
 static bool permit=true,server_enabled,offers=true;
 static unsigned ack_mode=1,discoveries,renewals,rebindings,firewall_checks;
+static bool usb_present, wifi_present, wifi_associated;
+static unsigned usb_sends, usb_polls, virtio_sends, virtio_polls;
+static unsigned wifi_sends, wifi_polls;
+static const uint8_t virtio_mac[6] = {2, 0, 0, 0, 0, 1};
+static const uint8_t usb_mac[6] = {2, 0, 0, 0, 0, 2};
+static const uint8_t wifi_mac[6] = {2, 0, 0, 0, 0, 3};
 static uint8_t queued[16][1514],captured[16][1514],allocation[65536];
 static unsigned queue_sizes[16],capture_sizes[16],qhead,qcount,capture_count;
 static const uint32_t offered_ip=0xc0a8585a,server_ip=0xc0a85801;
@@ -37,7 +43,7 @@ static void dhcp_reply(unsigned type,uint32_t xid) {
   uint8_t *h=frame+14;h[0]=0x45;put16(h+2,28+at);h[8]=64;h[9]=17;put32(h+12,server_ip);put32(h+16,0xffffffff);put16(h+10,checksum(h,20));
   put16(h+20,67);put16(h+22,68);put16(h+24,8+at);memcpy(h+28,packet,at);
 }
-bool virtio_net_send(const void *buffer,unsigned size) {
+static bool adapter_send(const void *buffer,unsigned size) {
   const uint8_t *frame=buffer;
   if(!server_enabled) {assert(capture_count<16);memcpy(captured[capture_count],frame,size);capture_sizes[capture_count++]=size;return true;}
   if(be16(frame+12)==0x806) {
@@ -56,12 +62,144 @@ bool virtio_net_send(const void *buffer,unsigned size) {
   }
   return true;
 }
-void virtio_net_poll(void (*callback)(const uint8_t *,uint32_t)) {
+static void adapter_poll(void (*callback)(const uint8_t *,uint32_t)) {
   unsigned budget=qcount;
   while(budget-- && qcount) {unsigned at=qhead;qhead=(qhead+1)%16;qcount--;callback(queued[at],queue_sizes[at]);}
 }
+bool virtio_net_send(const void *buffer, unsigned size) {
+  assert(!memcmp((const uint8_t *)buffer + 6, virtio_mac, sizeof(virtio_mac)));
+  virtio_sends++;
+  return adapter_send(buffer, size);
+}
+void virtio_net_poll(void (*callback)(const uint8_t *, uint32_t)) {
+  virtio_polls++;
+  adapter_poll(callback);
+}
+bool usb_ethernet_mac(uint8_t address[6]) {
+  if (!usb_present) return false;
+  memcpy(address, usb_mac, sizeof(usb_mac));
+  return true;
+}
+bool usb_ethernet_send(const void *buffer, unsigned size) {
+  assert(usb_present && !memcmp((const uint8_t *)buffer + 6, usb_mac, sizeof(usb_mac)));
+  usb_sends++;
+  return adapter_send(buffer, size);
+}
+void usb_ethernet_poll(void (*callback)(const uint8_t *, uint32_t)) {
+  assert(usb_present);
+  usb_polls++;
+  adapter_poll(callback);
+}
+void brcm_wifi_poll(void) {}
+bool brcm_wifi_connected(void) { return wifi_associated; }
+bool brcm_usb_mac(uint8_t address[6]) {
+  if (!wifi_present) return false;
+  memcpy(address, wifi_mac, sizeof(wifi_mac));
+  return true;
+}
+bool brcm_usb_send(const void *buffer, unsigned size) {
+  assert(wifi_present && wifi_associated &&
+         !memcmp((const uint8_t *)buffer + 6, wifi_mac, sizeof(wifi_mac)));
+  wifi_sends++;
+  return adapter_send(buffer, size);
+}
+void brcm_usb_poll(void (*callback)(const uint8_t *, uint32_t)) {
+  if (!wifi_present || !callback) return;
+  wifi_polls++;
+  adapter_poll(callback);
+}
+static void expect_dhcp_bound(void) {
+  for (unsigned i = 0; i < 8; i++) {
+    net_poll();
+    tick++;
+  }
+  assert(dhcp_state == DHCP_BOUND && ip == offered_ip);
+}
+static void check_wifi_selection(void) {
+  net_config(0xc0a80102, 0xffffff00, 0xc0a80101, 0x08080808);
+  wifi_present = true;
+  net_poll();
+  assert(nic == VIRTIO && ip == 0xc0a80102 && !wifi_sends && !wifi_polls);
+
+  ack_mode = 1;
+  wifi_associated = true;
+  unsigned sends = virtio_sends, polls = virtio_polls;
+  net_poll();
+  assert(nic == USB_WIFI && !ip && !gateway && !dns_server && dhcp_state == DHCP_SELECTING);
+  assert(net_use_usb_ethernet(true) == -16 && nic == USB_WIFI);
+  expect_dhcp_bound();
+  assert(wifi_sends >= 2 && wifi_polls && virtio_sends == sends && virtio_polls == polls);
+
+  wifi_associated = false;
+  net_poll();
+  assert(nic == VIRTIO && !ip && dhcp_state == DHCP_SELECTING);
+  expect_dhcp_bound();
+  assert(virtio_sends > sends && virtio_polls > polls);
+
+  usb_present = true;
+  assert(net_use_usb_ethernet(true) == 0);
+  expect_dhcp_bound();
+  wifi_associated = true;
+  expect_dhcp_bound();
+  assert(nic == USB_WIFI);
+  wifi_associated = false;
+  expect_dhcp_bound();
+  assert(nic == USB_ECM);
+
+  wifi_associated = true;
+  expect_dhcp_bound();
+  assert(nic == USB_WIFI);
+  usb_present = false;
+  wifi_present = false;
+  net_poll();
+  assert(nic == VIRTIO && !ip && dhcp_state == DHCP_SELECTING);
+  wifi_associated = false;
+  expect_dhcp_bound();
+  puts("PASS Wi-Fi association selects its data path and DHCP; link loss restores available Ethernet");
+}
+static void check_usb_ethernet(void) {
+  net_config(0xc0a80102, 0xffffff00, 0, 0);
+  assert(net_use_usb_ethernet(true) == -19 && nic == VIRTIO && ip == 0xc0a80102);
+  unsigned previous_usb_polls = usb_polls, previous_usb_sends = usb_sends;
+  usb_present = true;
+  net_poll();
+  assert(!net_usb_ethernet_selected() && usb_polls == previous_usb_polls && ip == 0xc0a80102);
+
+  assert(net_use_usb_ethernet(true) == 0);
+  assert(net_usb_ethernet_selected() && !ip && dhcp_state == DHCP_SELECTING);
+  unsigned sends = virtio_sends, polls = virtio_polls;
+  expect_dhcp_bound();
+  assert(usb_sends >= previous_usb_sends + 2 && usb_polls > previous_usb_polls);
+  assert(virtio_sends == sends && virtio_polls == polls);
+
+  usb_present = false;
+  net_poll();
+  assert(!net_usb_ethernet_selected() && !ip && virtio_polls > polls);
+  expect_dhcp_bound();
+  assert(virtio_sends > sends);
+
+  nic = NONE;
+  link_ready = false;
+  usb_present = true;
+  expect_dhcp_bound();
+  assert(net_usb_ethernet_selected());
+  usb_present = false;
+  net_poll();
+  assert(nic == NONE && !link_ready && !ip && dhcp_state == DHCP_OFF);
+  puts("PASS USB Ethernet selection, DHCP on the active interface, disconnect fallback and USB-only hot-plug");
+}
+static void check_wifi_only(void) {
+  wifi_present = true;
+  wifi_associated = true;
+  expect_dhcp_bound();
+  assert(nic == USB_WIFI);
+  wifi_associated = false;
+  net_poll();
+  assert(nic == NONE && !link_ready && !ip && dhcp_state == DHCP_OFF);
+  puts("PASS Wi-Fi can connect and disconnect without an Ethernet adapter");
+}
 int main(void) {
-  nic=VIRTIO;link_ready=true;mac[0]=2;mac[5]=1;
+  nic=VIRTIO;link_ready=true;memcpy(mac,virtio_mac,6);
   net_config(0xc0a80102,0xffffff00,0,0);
   uint8_t data[4000],out[4000];for(unsigned i=0;i<sizeof(data);i++)data[i]=i*17;
   assert(net_udp_send(0xffffffff,1234,9000,data,sizeof(data))==sizeof(data));assert(capture_count==3 && firewall_checks==1);
@@ -84,5 +222,8 @@ int main(void) {
   offers=true;ack_mode=1;for(unsigned i=0;i<8;i++)net_poll();assert(dhcp_state==DHCP_BOUND);
   ack_mode=2;tick=dhcp_acquired+200;for(unsigned i=0;i<5;i++)net_poll();assert(!ip && dhcp_state==DHCP_RETRY);
   puts("PASS DHCP discovery, ACK, secondary DNS, T1 renewal, T2 rebinding, expiry and NAK invalidation");
+  check_wifi_selection();
+  check_usb_ethernet();
+  check_wifi_only();
   return 0;
 }

@@ -1,3 +1,4 @@
 *.sh text eol=lf
 avalanche/vendor/rtw88/rtw8821c_fw.bin -text
+avalanche/vendor/brcmfmac/brcmfmac43236b.bin -text
 **/boot/**/grub.cfg text eol=lf

@@ -1,4 +1,6 @@
 #include "usb.h"
+#include "bluetooth_discovery.h"
+#include "brcm_usb.h"
 #include "rtw8821cu.h"
 #define SLOTS 8
 #define RING_SIZE 64
@@ -13,9 +15,9 @@ struct ring {
 } __attribute__((aligned(64)));
 struct endpoint {
   struct ring ring;
-  uint64_t awaited;
+  uint64_t awaited, control_data;
   unsigned expected, actual, code;
-  bool pending, configured;
+  bool pending, configured, short_data;
 };
 struct device {
   uint8_t output[2048] __attribute__((aligned(64)));
@@ -62,19 +64,13 @@ static struct {
   struct { uint64_t address; unsigned bytes; } transfers[USB_AUDIO_PACKETS];
 } uac;
 static uint8_t uac_packets[USB_AUDIO_PACKETS][256] __attribute__((aligned(4096)));
-enum { BT_MISSING, BT_IDLE, BT_STARTING, BT_SCANNING, BT_STOPPING, BT_FAILED };
 static struct {
-  unsigned slot, state, phase, count;
-  uint16_t opcode;
-  uint32_t deadline;
-  bool requested, waiting;
-  unsigned event_used;
+  unsigned slot, event_used;
   uint8_t event[257];
   unsigned acl_in, acl_out, acl_in_packet, acl_out_packet;
   unsigned acl_limit, acl_credits, acl_outstanding, acl_used;
   bool acl_query;
   uint8_t acl_data[1028];
-  struct bluetooth_peer peers[24];
 } bluetooth;
 static struct {
   enum bluetooth_pair_state state;
@@ -109,8 +105,8 @@ static void pair_close(unsigned error) {
 }
 int usb_bluetooth_pair(const uint8_t address[6]) {
   if (!bluetooth.slot) return -19;
-  if ((bluetooth.state != BT_IDLE && bluetooth.state != BT_FAILED) ||
-      bluetooth.requested || bluetooth.waiting ||
+  enum bluetooth_scan_state scan = usb_bluetooth_state();
+  if ((scan != BT_IDLE && scan != BT_FAILED) ||
       (pairing.state != BT_PAIR_IDLE && pairing.state != BT_PAIR_FAILED))
     return -16;
   bool nonzero = false;
@@ -182,6 +178,11 @@ static void pair_command_event(const uint8_t *event, unsigned size) {
     parameters[6] = 0x18;
     parameters[7] = 0xcc;
     parameters[8] = 1;
+    uint16_t offset;
+    if (bluetooth_discovery_page(pairing.address, parameters + 8, &offset)) {
+      parameters[10] = offset;
+      parameters[11] = offset >> 8;
+    }
     parameters[12] = 1;
     pair_queue(0x0405, parameters, sizeof(parameters));
     pairing.state = BT_PAIR_CONNECTING;
@@ -298,68 +299,10 @@ static void service_pairing(void) {
   if (!xhci_control(bluetooth.slot, 0x20, 0, 0, 0, command_data, size))
     pair_close(0x03);
 }
-unsigned usb_bluetooth_state(void) { return bluetooth.state; }
-bool usb_bluetooth_scan(bool enabled) {
-  if (!bluetooth.slot) return false;
-  if (enabled && pairing.state != BT_PAIR_IDLE && pairing.state != BT_PAIR_FAILED)
-    return false;
-  bluetooth.requested = enabled;
-  if (enabled && bluetooth.state == BT_FAILED) bluetooth.state = BT_IDLE;
-  return true;
-}
-unsigned usb_bluetooth_peers(struct bluetooth_peer *out, unsigned capacity) {
-  unsigned count = bluetooth.count < capacity ? bluetooth.count : capacity;
-  memcpy(out, bluetooth.peers, count * sizeof(*out));
-  return count;
-}
-static void bluetooth_advertisement(const uint8_t *data, unsigned length) {
-  if (length < 2 || data[0] != 2 || bluetooth.state != BT_SCANNING) return;
-  unsigned reports = data[1];
-  data += 2;
-  length -= 2;
-  for (unsigned i = 0; i < reports && length >= 10; i++) {
-    unsigned size = data[8];
-    if (size > length - 10) return;
-    unsigned index = 0;
-    while (index < bluetooth.count &&
-           (bluetooth.peers[index].address_type != data[1] ||
-            __builtin_memcmp(bluetooth.peers[index].address, data + 2, 6)))
-      index++;
-    if (index == bluetooth.count) {
-      if (bluetooth.count < sizeof(bluetooth.peers) / sizeof(bluetooth.peers[0]))
-        bluetooth.count++;
-      else {
-        index = 0;
-        for (unsigned n = 1; n < bluetooth.count; n++)
-          if ((uint32_t)(clock_ticks() - bluetooth.peers[n].last_seen) >
-              (uint32_t)(clock_ticks() - bluetooth.peers[index].last_seen))
-            index = n;
-      }
-      memset(&bluetooth.peers[index], 0, sizeof(bluetooth.peers[index]));
-    }
-    struct bluetooth_peer *peer = &bluetooth.peers[index];
-    peer->address_type = data[1];
-    memcpy(peer->address, data + 2, sizeof(peer->address));
-    peer->rssi = (int8_t)data[9 + size];
-    peer->last_seen = clock_ticks();
-    for (unsigned at = 0; at < size;) {
-      unsigned field = data[9 + at];
-      if (!field || field > size - at - 1) break;
-      unsigned type = data[10 + at];
-      if (type == 9 || (type == 8 && !peer->name[0])) {
-        unsigned name_length = field - 1;
-        if (name_length >= sizeof(peer->name)) name_length = sizeof(peer->name) - 1;
-        for (unsigned n = 0; n < name_length; n++) {
-          uint8_t c = data[11 + at + n];
-          peer->name[n] = c >= 32 && c < 127 ? c : '?';
-        }
-        peer->name[name_length] = 0;
-      }
-      at += field + 1;
-    }
-    data += size + 10;
-    length -= size + 10;
-  }
+bool usb_bluetooth_scan(enum bluetooth_scan_mode mode) {
+  if (!bluetooth.slot || (mode != BT_SCAN_OFF && pairing.state != BT_PAIR_IDLE &&
+                         pairing.state != BT_PAIR_FAILED)) return false;
+  return bluetooth_discovery_request(mode);
 }
 static void bluetooth_event(const uint8_t *event, unsigned size) {
   if (size < 2 || event[1] != size - 2) return;
@@ -380,21 +323,7 @@ static void bluetooth_event(const uint8_t *event, unsigned size) {
                                          ? done : bluetooth.acl_outstanding;
       }
     }
-  if (event[0] == 0x3e) {
-    bluetooth_advertisement(event + 2, size - 2);
-    return;
-  }
-  if (event[0] != 0x0e || size < 6 || !bluetooth.waiting ||
-      (event[3] | ((unsigned)event[4] << 8)) != bluetooth.opcode)
-    return;
-  bluetooth.waiting = false;
-  if (event[5]) {
-    bluetooth.state = BT_FAILED;
-    bluetooth.requested = false;
-  } else if (bluetooth.state == BT_STOPPING)
-    bluetooth.state = BT_IDLE;
-  else if (++bluetooth.phase == 4)
-    bluetooth.state = BT_SCANNING;
+  bluetooth_discovery_event(event, size);
 }
 static void bluetooth_receive(const uint8_t *packet, unsigned size) {
   while (size--) {
@@ -406,48 +335,8 @@ static void bluetooth_receive(const uint8_t *packet, unsigned size) {
     }
   }
 }
-static void service_bluetooth(void) {
-  if (!bluetooth.slot) return;
-  if (bluetooth.waiting) {
-    if ((int32_t)(clock_ticks() - bluetooth.deadline) >= 0) {
-      bluetooth.waiting = bluetooth.requested = false;
-      bluetooth.state = BT_FAILED;
-    }
-    return;
-  }
-  if (bluetooth.state == BT_IDLE && bluetooth.requested) {
-    bluetooth.state = BT_STARTING;
-    bluetooth.phase = bluetooth.count = 0;
-  }
-  if (bluetooth.state == BT_SCANNING && !bluetooth.requested)
-    bluetooth.state = BT_STOPPING;
-  if (bluetooth.state != BT_STARTING && bluetooth.state != BT_STOPPING)
-    return;
-  uint8_t reset[] = {0x03, 0x0c, 0};
-  uint8_t event_mask[] = {0x01, 0x0c, 8, 0x00, 0x60, 0, 0, 0, 0, 0, 0x20};
-  uint8_t parameters[] = {0x0b, 0x20, 7, 0, 0x60, 0, 0x30, 0, 0, 0};
-  uint8_t enable[] = {0x0c, 0x20, 2, bluetooth.state == BT_STARTING, 0};
-  const uint8_t *command_data = enable;
-  unsigned size = sizeof(enable);
-  if (bluetooth.state == BT_STARTING && bluetooth.phase == 0) {
-    command_data = reset;
-    size = sizeof(reset);
-  } else if (bluetooth.state == BT_STARTING && bluetooth.phase == 1) {
-    command_data = event_mask;
-    size = sizeof(event_mask);
-  } else if (bluetooth.state == BT_STARTING && bluetooth.phase == 2) {
-    command_data = parameters;
-    size = sizeof(parameters);
-  }
-  bluetooth.opcode = command_data[0] | ((uint16_t)command_data[1] << 8);
-  bluetooth.deadline = clock_ticks() + 200;
-  bluetooth.waiting = true;
-  uint8_t command_buffer[sizeof(event_mask)];
-  memcpy(command_buffer, command_data, size);
-  if (!xhci_control(bluetooth.slot, 0x20, 0, 0, 0, command_buffer, size)) {
-    bluetooth.waiting = bluetooth.requested = false;
-    bluetooth.state = BT_FAILED;
-  }
+static bool bluetooth_scan_command(uint8_t *command, unsigned size) {
+  return xhci_control(bluetooth.slot, 0x20, 0, 0, 0, command, size);
 }
 static uint32_t read_reg(volatile uint32_t *base, unsigned offset) {
   return base[offset / 4];
@@ -540,21 +429,24 @@ void xhci_poll(void) {
           uac.error = -5;
       } else if (device && endpoint) {
         struct endpoint *ep = &device->ep[endpoint];
-        if (!ep->pending ||
-            (event->parameter != ep->awaited && (code == 1 || code == 13))) {
-          if (++event_head == 256) {
-            event_head = 0;
-            event_cycle ^= 1;
-          }
-          write64(runtime, 0x38, page_physical(&events[event_head]) | 8);
-          continue;
+        if (ep->pending && code == 13 && ep->control_data &&
+            event->parameter == ep->control_data) {
+          unsigned residue = event->status & 0xffffff;
+          ep->actual = residue <= ep->expected ? ep->expected - residue : 0;
+          ep->short_data = true;
+          goto next_event;
         }
+        if (!ep->pending ||
+            (event->parameter != ep->awaited && (code == 1 || code == 13)))
+          goto next_event;
         unsigned residue = event->status & 0xffffff;
-        ep->actual = residue <= ep->expected ? ep->expected - residue : 0;
+        if (!ep->short_data)
+          ep->actual = residue <= ep->expected ? ep->expected - residue : 0;
         ep->code = code;
         ep->pending = false;
       }
     }
+  next_event:
     if (++event_head == 256) {
       event_head = 0;
       event_cycle ^= 1;
@@ -628,44 +520,52 @@ static bool complete(struct device *device, unsigned endpoint) {
   console_putc('\n');
   return false;
 }
-bool xhci_control(unsigned slot, uint8_t type, uint8_t request, uint16_t value,
-                  uint16_t index, void *data, unsigned size) {
+int xhci_control_transfer(unsigned slot, uint8_t type, uint8_t request,
+                          uint16_t value, uint16_t index, void *data,
+                          unsigned size) {
   struct device *device = find(slot);
   if (!running || !device || size > sizeof(device->descriptor))
-    return false;
+    return -1;
   struct endpoint *ep = &device->ep[1];
   ep->expected = size;
   ep->pending = true;
   ep->code = 0;
+  ep->short_data = false;
+  ep->control_data = 0;
   uint64_t setup = type | (uint64_t)request << 8 | (uint64_t)value << 16 |
                    (uint64_t)index << 32 | (uint64_t)size << 48;
   bool input = type & 0x80;
   enqueue(&ep->ring, setup, 8,
           (2u << 10) | 64 | (size ? (input ? 3u : 2u) << 16 : 0));
-  if (size)
-    enqueue(&ep->ring, page_physical(data), size,
-            (3u << 10) | (input ? 1u << 16 : 0));
+  if (size) {
+    ep->control_data = enqueue(&ep->ring, page_physical(data), size,
+                               (3u << 10) | (input ? (1u << 16) | 4 : 0));
+  }
   ep->awaited = enqueue(&ep->ring, 0, 0,
                         (4u << 10) | 32 | (!size || !input ? 1u << 16 : 0));
   if (!complete(device, 1))
-    return false;
+    return -1;
   if (type == 2 && request == 1 && !value) {
     unsigned dci = (index & 15) * 2 + ((index & 0x80) ? 1 : 0);
     if (dci < 2 || dci >= 32)
-      return false;
+      return -1;
     struct endpoint *target = &device->ep[dci];
     unsigned state = (*(uint32_t *)(device->output + dci * context_bytes)) & 7;
     if (state == 2) {
       if (!command(0, (14u << 10) | (dci << 16) | (slot << 24)))
-        return false;
+        return -1;
       ring_init(&target->ring);
       if (!command(page_physical(target->ring.trb) | 1,
                    (16u << 10) | (dci << 16) | (slot << 24)))
-        return false;
+        return -1;
       target->pending = false;
     }
   }
-  return true;
+  return ep->actual;
+}
+bool xhci_control(unsigned slot, uint8_t type, uint8_t request, uint16_t value,
+                  uint16_t index, void *data, unsigned size) {
+  return xhci_control_transfer(slot, type, request, value, index, data, size) >= 0;
 }
 int xhci_bulk(unsigned slot, unsigned endpoint, void *data, unsigned size,
               bool input) {
@@ -690,6 +590,29 @@ int xhci_bulk(unsigned slot, unsigned endpoint, void *data, unsigned size,
     memcpy(data, bounce, ep->actual);
   return ep->actual;
 }
+int xhci_bulk_in_poll(unsigned slot, unsigned endpoint, void *dma,
+                      unsigned size) {
+  struct device *device = find(slot);
+  if (!running || !device || !endpoint || endpoint > 15 || !size ||
+      size > 4096 || ((uintptr_t)dma & 4095))
+    return -1;
+  unsigned dci = endpoint * 2 + 1;
+  struct endpoint *ep = &device->ep[dci];
+  if (!ep->configured) return -1;
+  if (ep->pending) return 0;
+  if (ep->code) {
+    unsigned code = ep->code;
+    ep->code = 0;
+    return code == 1 || code == 13 ? (int)ep->actual : -1;
+  }
+  ep->expected = size;
+  ep->pending = true;
+  ep->awaited = enqueue(&ep->ring, page_physical(dma), size,
+                        (1u << 10) | 32 | 4);
+  __asm__ volatile("sfence" ::: "memory");
+  doorbells[slot] = dci;
+  return 0;
+}
 static uint32_t *input_context(struct device *device, unsigned index) {
   return (void *)(device->input + (index + 1) * context_bytes);
 }
@@ -705,6 +628,27 @@ static void endpoint_context(struct device *device, unsigned dci, unsigned type,
   ctx[2] = ptr;
   ctx[3] = ptr >> 32;
   ctx[4] = packet | ((type == 7 ? packet : 0) << 16);
+}
+static bool configure_brcm_usb(struct device *device, unsigned length) {
+  struct brcm_usb_config config;
+  if (brcm_usb_attached() ||
+      !brcm_usb_parse(device->descriptor, length, &config))
+    return false;
+  unsigned rx = config.input * 2 + 1, tx = config.output * 2;
+  unsigned slot = device->slot;
+  memset(device->input, 0, sizeof(device->input));
+  uint32_t *flags = (void *)device->input;
+  flags[1] = 1u | (1u << rx) | (1u << tx);
+  uint32_t *ctx = input_context(device, 0);
+  memcpy(ctx, device->output, context_bytes);
+  ctx[0] = (ctx[0] & ~(31u << 27)) | ((rx > tx ? rx : tx) << 27);
+  endpoint_context(device, rx, 6, config.input_packet, 0);
+  endpoint_context(device, tx, 2, config.output_packet, 0);
+  if (!command(page_physical(device->input), (12u << 10) | (slot << 24)) ||
+      !xhci_control(slot, 0, 9, config.configuration, 0, NULL, 0))
+    return false;
+  brcm_usb_attach(slot, &config);
+  return true;
 }
 static bool configure_rtw8821cu(struct device *device, unsigned vendor,
                                unsigned product, unsigned length) {
@@ -1150,6 +1094,11 @@ static bool enumerate(unsigned port, unsigned speed, unsigned route,
   unsigned total = device->descriptor[2] | (unsigned)device->descriptor[3] << 8;
   if (total < 9 || total > sizeof(device->descriptor) || !descriptor(device, 2, total))
     goto failed;
+  if (brcm_usb_match(vendor, product)) {
+    if (configure_brcm_usb(device, total))
+      return true;
+    goto failed;
+  }
   if (rtw8821cu_usb_match(vendor, product)) {
     if (configure_rtw8821cu(device, vendor, product, total))
       return true;
@@ -1275,7 +1224,7 @@ static bool enumerate(unsigned port, unsigned speed, unsigned route,
       goto failed;
   } else if (kind == 0xe0) {
     bluetooth.slot = slot;
-    bluetooth.state = BT_IDLE;
+    bluetooth_discovery_reset(true);
     bluetooth.acl_in = in;
     bluetooth.acl_out = out;
     bluetooth.acl_in_packet = in_packet;
@@ -1324,16 +1273,17 @@ static void detach_branch(unsigned port, unsigned route, unsigned depth) {
         continue;
       device->hid_pending = false;
       device->hub_ports = 0;
-      if (bluetooth.slot == device->slot)
-        {
-          memset(&bluetooth, 0, sizeof(bluetooth));
-          memset(&pairing, 0, sizeof(pairing));
-        }
+      if (bluetooth.slot == device->slot) {
+        bluetooth_discovery_reset(false);
+        memset(&bluetooth, 0, sizeof(bluetooth));
+        memset(&pairing, 0, sizeof(pairing));
+      }
       if (ethernet.slot == device->slot)
         memset(&ethernet, 0, sizeof(ethernet));
       if (uac.slot == device->slot)
         memset(&uac, 0, sizeof(uac));
       usb_storage_detach(128 + device->slot);
+      brcm_usb_detach(device->slot);
       rtw8821cu_usb_detach(device->slot);
       if (command(0, (10u << 10) | (device->slot << 24))) {
         dcbaa[device->slot] = 0;
@@ -1393,7 +1343,7 @@ void xhci_service_ports(void) {
     }
   }
   service_hubs();
-  service_bluetooth();
+  bluetooth_discovery_poll(bluetooth_scan_command);
   service_pairing();
   service_bt_acl();
   bluetooth_audio_poll();
