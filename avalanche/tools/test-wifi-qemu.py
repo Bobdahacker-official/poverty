@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Exercise the complete Wi-Fi path over QEMU xHCI and USB redirection."""
 
+import hashlib
 import os
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -12,43 +14,94 @@ from pathlib import Path
 from struct import pack, unpack_from
 
 root = Path(__file__).resolve().parents[2]
-fw = (root / "avalanche/vendor/brcmfmac/brcmfmac43236b.bin").read_bytes()
-dev = pack("<BBHBBBBHHHBBBB", 18, 1, 512, 255, 0, 0, 64, 0xA5C, 0xBD17, 256, 0, 0, 0, 1)
-cfg = bytes(
-    (
-        9,
-        2,
-        32,
-        0,
-        1,
-        1,
-        0,
-        128,
-        50,
-        9,
-        4,
-        0,
-        0,
-        2,
-        255,
-        2,
-        255,
-        0,
-        7,
-        5,
-        129,
-        2,
-        0,
-        2,
-        0,
-        7,
-        5,
-        2,
-        2,
-        0,
-        2,
-        0,
+# USB identities, boot ROM replies and firmware capabilities for each run.
+boards = {
+    "43236b": (0x0A5C, 0xBD17, 43236, 3, 1, False),
+    "43143": (0x0A5C, 0xBD1E, 43143, 0, 1, False),
+    "43242a": (0x043E, 0x3101, 43242, 1, 1, True),
+    "43569": (0x0A5C, 0xBD27, 43569, 0, 2, False),
+    "4373": (0x04B4, 0xBD29, 0x4373, 2, 2, True),
+}
+if __name__ == "__main__" and len(sys.argv) == 1:
+    for model in boards:
+        subprocess.run([sys.executable, __file__, model], check=True)
+    sys.exit(0)
+
+# The desktop test imports this fixture for the composite device.
+model = sys.argv[1] if __name__ == "__main__" else "4373"
+vendor_id, product_id, chip, rev, scan_version, protected = boards[model]
+fw = (root / f"avalanche/vendor/brcmfmac/brcmfmac{model}.bin").read_bytes()
+key = b"fixture-password"
+rsn = bytes.fromhex("30140100000fac040100000fac040100000fac020000")
+device_class = (255, 0, 0)
+hci = None
+interfaces = [(0, 255, 2, 255)]
+endpoints = [(0, 0, 64, 0, 0), (16, 0, 64, 0, 0), (2, 2, 512, 0, 0), (17, 2, 512, 0, 0)]
+wlan = bytes(
+    (9, 4, 0, 0, 2, 255, 2, 255, 0, 7, 5, 129, 2, 0, 2, 0, 7, 5, 2, 2, 0, 2, 0)
+)
+bt = b""
+if model == "4373":
+    # Synthetic combo exercises two functions on a single USB slot.
+    from hci_fixture import HciFixture
+
+    hci = HciFixture()
+    device_class = (0xEF, 2, 1)
+    interfaces.append((1, 0xE0, 1, 1))
+    endpoints.extend(((19, 3, 16, 4, 1), (20, 2, 512, 0, 1), (4, 2, 512, 0, 1)))
+    bt = bytes(
+        (
+            9,
+            4,
+            1,
+            0,
+            3,
+            0xE0,
+            1,
+            1,
+            0,
+            7,
+            5,
+            131,
+            3,
+            16,
+            0,
+            4,
+            7,
+            5,
+            132,
+            2,
+            0,
+            2,
+            0,
+            7,
+            5,
+            4,
+            2,
+            0,
+            2,
+            0,
+        )
     )
+dev = pack(
+    "<BBHBBBBHHHBBBB",
+    18,
+    1,
+    512,
+    *device_class,
+    64,
+    vendor_id,
+    product_id,
+    256,
+    0,
+    0,
+    0,
+    1,
+)
+cfg = (
+    pack("<BBH5B", 9, 2, 9 + len(wlan) + len(bt), len(interfaces), 1, 0, 128, 50)
+    + wlan
+    + bt
 )
 download = bytearray()
 log = []
@@ -75,13 +128,20 @@ def event(kind, status, data=b"", flags=0):
 
 def scan(request):
     version, action, token = unpack_from("<IHH", request)
-    assert version == 1 and action == 1
+    assert version == scan_version and action == 1
+    assert len(request) == (80 if version == 2 else 72)
+    if version == 2:
+        assert unpack_from("<HH", request, 8) == (2, 72)
     bss = bytearray(128)
-    struct.pack_into("<2I6s2HB", bss, 0, 109, len(bss), ap, 100, 1, len(ssid))
+    if protected:
+        struct.pack_into("<H2xI", bss, 116, 128, len(rsn))
+        bss += rsn
+    caps = 0x11 if protected else 1
+    struct.pack_into("<2I6s2HB", bss, 0, 109, len(bss), ap, 100, caps, len(ssid))
     bss[19 : 19 + len(ssid)] = ssid
     struct.pack_into("<Hh", bss, 76, 0, -55)
     bss[88] = 6
-    event(69, 8, pack("<IIHH", 140, 109, token, 1) + bss)
+    event(69, 8, pack("<IIHH", 12 + len(bss), 109, token, 1) + bss)
     event(69, 0, pack("<IIHH", 12, 109, token, 0))
 
 
@@ -151,11 +211,45 @@ def dhcp(request):
             b"\xff" * 4,
         )
     )
-    total = sum(unpack_from("!10H", header))
+    struct.pack_into("!H", header, 10, checksum(header))
+    queued.append(b"\x20\0\0\0" + mac + ap + b"\x08\0" + header + udp + data)
+
+
+def checksum(packet):
+    words = unpack_from(f"!{len(packet) // 2}H", packet)
+    total = sum(words)
     while total >> 16:
         total = (total & 65535) + (total >> 16)
-    struct.pack_into("!H", header, 10, (~total) & 65535)
-    queued.append(b"\x20\0\0\0" + mac + ap + b"\x08\0" + header + udp + data)
+    return ~total & 65535
+
+
+def ethernet(packet):
+    """Respond to DHCP, resolve one LAN peer, and echo the guest's ICMP payload."""
+    assert packet[:4] == bytes.fromhex("20000000") and packet[10:16] == mac
+    ethertype = packet[16:18]
+    payload = packet[18:]
+    peer_ip, guest_ip = socket.inet_aton("192.168.17.9"), socket.inet_aton(
+        "192.168.17.7"
+    )
+    header = packet[:4] + mac + ap + ethertype
+    if ethertype == bytes.fromhex("0806"):
+        if payload[6:8] == pack("!H", 1) and payload[24:28] == peer_ip:
+            assert payload[8:18] == mac + guest_ip
+            queued.append(
+                header + payload[:6] + pack("!H", 2) + ap + peer_ip + mac + guest_ip
+            )
+    elif ethertype == bytes.fromhex("0800"):
+        assert payload[0] == 0x45 and checksum(payload[:20]) == 0
+        if payload[9] == 17 and payload[20:24] == pack("!HH", 68, 67):
+            dhcp(payload[28:])
+        elif payload[9] == 1:
+            assert packet[4:10] == ap and payload[12:20] == guest_ip + peer_ip
+            icmp = payload[20 : unpack_from("!H", payload, 2)[0]]
+            assert icmp[0] == 8 and checksum(icmp) == 0
+            icmp[:4] = bytes(4)
+            struct.pack_into("!H", icmp, 2, checksum(icmp))
+            # Swapping IPv4 addresses preserves the header checksum.
+            queued.append(header + payload[:12] + peer_ip + guest_ip + icmp)
 
 
 def serve(conn):
@@ -177,21 +271,19 @@ def serve(conn):
 
     def descriptors():
         types, sizes = bytearray([255] * 32), [0] * 32
-        for ep, typ, size in ((0, 0, 64), (16, 0, 64), (2, 2, 512), (17, 2, 512)):
+        intervals, owners = bytearray(32), bytearray(32)
+        for ep, typ, size, interval, owner in endpoints:
             types[ep], sizes[ep] = typ, size
-        send(5, types + bytes(64) + pack("<32H", *sizes))
-        send(
-            4,
-            pack("<I", 1)
-            + bytes(32)
-            + b"\xff"
-            + bytes(31)
-            + b"\x02"
-            + bytes(31)
-            + b"\xff"
-            + bytes(31),
-        )
+            intervals[ep], owners[ep] = interval, owner
+        send(5, types + intervals + owners + pack("<32H", *sizes))
+        fields = b"".join(pack("32s", bytes(col)) for col in zip(*interfaces))
+        send(4, pack("<I", len(interfaces)) + fields)
 
+    pmk_installed = False
+    recovery = model == "43236b"
+    errors_to_inject = [4, None] if recovery else []  # STALL followed by timeout.
+    unanswered_control = {}
+    reconnect = False
     try:
         kind, size, _ = unpack_from("<III", receive(12))
         assert kind == 0
@@ -199,27 +291,47 @@ def serve(conn):
         send(0, pack("<64sI", b"Avalanche Wi-Fi fixture", 0x72))
         assert device_enabled.wait(40), "Guest did not reach rescue shell"
         descriptors()
-        send(1, pack("<4B3H", 2, 255, 0, 0, 0xA5C, 0xBD17, 256))
+        send(1, pack("<4B3H", 2, *device_class, vendor_id, product_id, 256))
         while True:
             kind, size, ident = unpack_from("<IIQ", receive(16))
             data = receive(size)
+            if hci and hci.handle(kind, ident, data, send):
+                continue
             if kind in (6, 7):
                 descriptors()
                 send(8, bytes((0, data[0] if data else 1)), ident)
             elif kind == 100:
                 ep, req, typ, _, value, index, n = unpack_from("<4B3H", data)
+                status = 0
                 result = b""
                 log.append((typ, req, value, n))
                 if typ == 0x80 and req == 6:
                     result = {
-                        0x100: dev,
+                        0x100: (
+                            dev[:10] + pack("<H", 0x0BDC) + dev[12:]
+                            if recovery and running
+                            else dev
+                        ),
                         0x200: cfg,
-                        0x600: bytes((10, 6, 0, 2, 255, 0, 0, 64, 1, 0)),
+                        0x600: bytes((10, 6, 0, 2, *device_class, 64, 1, 0)),
                     }.get(value, b"")
                 elif typ == 0xC1:
                     if req == 5:
+                        if errors_to_inject:
+                            status = errors_to_inject.pop(0)
+                            if status is not None:
+                                send(
+                                    100,
+                                    pack(
+                                        "<4B3H", ep, req, typ, status, value, index, 0
+                                    ),
+                                    ident,
+                                )
+                            else:
+                                unanswered_control[ident] = (ep, req, typ, value, index)
+                            continue
                         result = pack(
-                            "<6I", 0xA123 if running else 43236, 3, 0, 0, 0, 0
+                            "<6I", 0xA123 if running else chip, rev, 0, 0, 0, 0
                         )
                     elif req == 3:
                         download.clear()
@@ -231,27 +343,41 @@ def serve(conn):
                     elif req == 2:
                         assert download == fw
                         running = True
+                        reconnect = recovery
                         result = bytes(8)
                     elif req == 8:
                         assert running
-                        result = bytes(24)
+                        if model == "43569":
+                            status = 4  # USB STALL on optional RESETCFG
+                        else:
+                            result = bytes(24)
                     else:
                         assert False, req
                 elif typ == 0x21:
+                    assert index == 0
                     cmd, length, flags, _ = unpack_from("<4I", data, 10)
-                    name = data[26:].split(b"\0", 1)[0]
+                    name = data[26:].split(b"\0", 1)[0] if cmd in (262, 263) else b""
                     log.append((cmd, name))
                     body = b""
                     if cmd == 98:
                         body = bytearray(48)
-                        struct.pack_into("<I", body, 12, 3)
-                        struct.pack_into("<I", body, 44, 43236)
+                        struct.pack_into("<I", body, 12, rev)
+                        struct.pack_into("<I", body, 44, chip)
                     elif cmd == 262:
-                        body = (
-                            bytes.fromhex("021020304050")
-                            if name == b"cur_etheraddr"
-                            else bytes(length)
-                        )
+                        if name == b"cur_etheraddr":
+                            body = mac
+                        elif name == b"scan_ver":
+                            body = pack("<I", scan_version)
+                        elif name == b"event_msgs":
+                            body = bytes(16 if model == "43236b" else 25)
+                        else:
+                            raise AssertionError(name)
+                    elif cmd == 268:
+                        assert protected and length == 132
+                        pmk_installed = any(data[26:])
+                        if pmk_installed:
+                            expected = hashlib.pbkdf2_hmac("sha1", key, ssid, 4096, 32)
+                            assert data[26:] == pack("<HH128s", 32, 0, expected)
                     elif cmd == 263 and name == b"escan":
                         scan(data[27 + len(name) :])
                     elif cmd == 263 and name == b"join":
@@ -262,12 +388,22 @@ def serve(conn):
                         )
                         event(16, 0, flags=1)
                         event(0, 0)
+                        assert pmk_installed == protected
+                        if protected:
+                            event(46, 6)
                     elif cmd == 52:
                         event(16, 0)
                     response = pack("<4I", cmd, len(body), flags, 0) + body
                 elif typ == 0xA1:
                     assert response is not None
                     result, response = response, None
+                if reconnect:
+                    reconnect = False
+                    send(2, b"")
+                    time.sleep(0.15)
+                    descriptors()
+                    send(1, pack("<4B3H", 2, *device_class, vendor_id, 0x0BDC, 256))
+                    continue
                 result = result[:n]
                 send(
                     100,
@@ -276,7 +412,7 @@ def serve(conn):
                         ep,
                         req,
                         typ,
-                        0,
+                        status,
                         value,
                         index,
                         len(result) if ep & 128 else n,
@@ -293,9 +429,13 @@ def serve(conn):
                     body = data[10:]
                     if not running:
                         download.extend(body)
-                    elif n > 278 and body[16:18] == b"\x08\0" and body[27] == 17:
-                        dhcp(body[46:])
+                    elif n:
+                        ethernet(body)
                     send(101, pack("<BBHIH", ep, 0, n, 0, 0), ident)
+            elif kind == 21 and ident in unanswered_control:
+                # Complete cancellation before QEMU reuses the TRB address.
+                ep, req, typ, value, index = unanswered_control.pop(ident)
+                send(100, pack("<4B3H", ep, req, typ, 1, value, index, 0), ident)
             elif kind not in (3, 21):
                 raise AssertionError((kind, size))
             if pending and queued:
@@ -345,6 +485,19 @@ def main():
                 "-device",
                 "usb-redir,chardev=redir,bus=xhci.0",
             ]
+            if protected:
+                (path / "fixturekey").write_bytes(key)
+                subprocess.run(
+                    [
+                        sys.executable,
+                        root / "avalanche/tools/mkdisk.py",
+                        path / "av.img",
+                        path / "fixturekey",
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                )
+                cmd.extend(("-drive", f"file={path}/av.img,format=raw,if=ide"))
             for name, flag in (("QEMU_BIOS", "-bios"), ("QEMU_DATA", "-L")):
                 if os.environ.get(name):
                     cmd.extend((flag, os.environ[name]))
@@ -385,15 +538,27 @@ def main():
                     device_enabled.set()
                     for _ in range(30):
                         result = rescue(b"wifi status")
-                        if b"Broadcom BCM43236B" in result:
+                        if model.upper().encode() in result:
                             break
                         time.sleep(0.1)
-                    assert b"Broadcom BCM43236B" in result, (result, log[-20:])
+                    assert model.upper().encode() in result, (result, log[-20:])
+                    if hci:
+                        hci.check()
+                        print(
+                            "PASS composite Bluetooth HCI and RTL8761BU firmware upload"
+                        )
+                    if model == "43236b":
+                        stalled = rescue(b"wifi init")
+                        assert b"operation failed" in stalled, stalled
+                        timeout = rescue(b"wifi init")
+                        assert b"operation failed" in timeout, timeout
                     result = rescue(b"wifi init")
-                    assert b"Broadcom Wi-Fi radio ready." in result, (result, log[-24:])
+                    assert b"Wi-Fi radio ready." in result, (result, log[-24:])
+                    if model == "43236b":
+                        print("PASS EP0 stall, timeout recovery and USB re-enumeration")
                     assert running and download == fw and (262, b"cur_etheraddr") in log
                     print(
-                        "PASS xHCI hot-plug, full TRX download, and short BCDC responses"
+                        f"PASS {model} xHCI hot-plug, full TRX download and short BCDC responses"
                     )
                     assert b"Wi-Fi scan started." in rescue(b"wifi scan")
                     for _ in range(20):
@@ -402,7 +567,9 @@ def main():
                             break
                         time.sleep(0.1)
                     assert ssid in result, (result, log[-20:])
-                    assert b"Wi-Fi association started." in rescue(b"wifi join 1")
+                    join = b"wifi join 1" + (b" /fixturekey" if protected else b"")
+                    result = rescue(join)
+                    assert b"Wi-Fi association started." in result, (result, log[-12:])
                     for _ in range(30):
                         result = rescue(b"netdiag")
                         if b"IPv4 192.168.17.7 " in result:
@@ -410,12 +577,15 @@ def main():
                         time.sleep(0.2)
                     assert (
                         b"IPv4 192.168.17.7 " in result
-                        and b"Broadcom USB Wi-Fi" in result
+                        and model.upper().encode() in result
                     ), result
+                    reply = rescue(b"ping 192.168.17.9")
+                    assert b"Reply in " in reply, reply
                     assert b"Wi-Fi disconnected." in rescue(b"wifi disconnect")
                     assert b"IPv4 0.0.0.0 " in rescue(b"netdiag")
                     print(
-                        "PASS scan, association, Ethernet framing, DHCP and disconnect"
+                        f"PASS escan v{scan_version}, {'WPA2' if protected else 'open'} "
+                        "association, DHCP, ARP, ICMP echo and disconnect"
                     )
             finally:
                 machine.terminate()

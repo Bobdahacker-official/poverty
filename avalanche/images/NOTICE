@@ -1,5 +1,11 @@
-Avalanche Kernel 0.4.0 source, user applications, avalanche.elf and the
-Avalanche filesystem image are covered by ../LICENSE (MIT).
+Avalanche source and user applications are covered by ../LICENSE (MIT)
+except for third-party components distributed under their own terms.
+
+The kernel and boot ISOs include wireless firmware. The Broadcom and
+Cypress FullMAC binaries and license terms are in ../vendor/brcmfmac/.
+The Realtek Bluetooth files are in ../vendor/rtl_bt/ and the RTL8821C
+Wi-Fi files are in ../vendor/rtw88/. These components retain their
+original licenses. Copies are also included in /licenses on each ISO.
 
 avalanche.iso additionally contains unmodified GNU GRUB 2.12-9+deb13u2
 binaries from Debian, distributed under the respective licenses in

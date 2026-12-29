@@ -5,11 +5,13 @@
  */
 #include "brcm_wifi.h"
 #include "brcm_usb.h"
+#include "../vendor/bearssl/bearssl_hmac.h"
 
 enum {
   WLC_UP = 2, WLC_DOWN = 3, WLC_SET_INFRA = 20, WLC_SET_AUTH = 22,
   WLC_SET_SSID = 26, WLC_SCAN = 50, WLC_DISASSOC = 52, WLC_SET_PM = 86,
   WLC_SET_SCAN_CHANNEL_TIME = 185, WLC_SET_SCAN_UNASSOC_TIME = 187,
+  WLC_SET_SCAN_PASSIVE_TIME = 258,
   WLC_GET_VAR = 262,
   WLC_SET_VAR = 263, WLC_SET_WSEC_PMK = 268,
   WLC_EVENT_SET_SSID = 0, WLC_EVENT_DEAUTH = 5, WLC_EVENT_DEAUTH_IND = 6,
@@ -18,8 +20,12 @@ enum {
   EVENT_SUCCESS = 0, EVENT_NO_NETWORKS = 3, EVENT_PARTIAL = 8,
   SUP_COMPLETED = 6, SUP_TIMEOUT = 7,
   EVENT_BYTES = 72, ESCAN_HEADER = 12, BSS_INFO_SIZE = 128,
-  EVENT_MASK_BYTES = 16, SCAN_TICKS = 2000, JOIN_TICKS = 3000,
-  MAX_APS = 64, SSID_BYTES = 32, PSK_BYTES = 64, BCME_UNSUPPORTED = -23,
+  LEGACY_EVENT_MASK = 16, WCC_EVENT_MASK = 27,
+  SCAN_V1_BYTES = 64, SCAN_V2_BYTES = 72,
+  SCAN_TICKS = 2000, JOIN_TICKS = 3000,
+  MAX_APS = 64, SSID_BYTES = 32, PSK_BYTES = 64, PMK_BYTES = 32,
+  BCME_BADARG = -2, BCME_BUFTOOSHORT = -14, BCME_BUFTOOLONG = -15,
+  BCME_UNSUPPORTED = -23, BCME_VERSION = -37,
   CAP_ESS = 0x0001, CAP_IBSS = 0x0002, CAP_PRIVACY = 0x0010,
 };
 
@@ -39,6 +45,7 @@ static struct {
   uint16_t scan_id;
   uint32_t scan_deadline, join_deadline;
   bool ready, scanning, scan_abort, scan_power_restore;
+  bool scan_v2, legacy_pmk;
   bool associated, authorized, clear_key, disassociate;
   const char *scan_status, *link_status;
 } station;
@@ -102,11 +109,26 @@ static int iovar_word(const char *name, uint32_t value) {
   put32(data, value);
   return iovar_set(name, data, sizeof(data));
 }
-static int enable_events(void) {
-  uint8_t mask[sizeof("event_msgs") + EVENT_MASK_BYTES] = "event_msgs";
-  int result = brcm_usb_dcmd(WLC_GET_VAR, false, mask, sizeof(mask));
+static bool format_error(int result) {
+  return result == BCME_BADARG || result == BCME_UNSUPPORTED ||
+         result == BCME_BUFTOOSHORT || result == BCME_BUFTOOLONG ||
+         result == BCME_VERSION;
+}
+static int enable_events(bool legacy) {
+  uint8_t mask[sizeof("event_msgs") + WCC_EVENT_MASK] = "event_msgs";
+  unsigned length = legacy ? LEGACY_EVENT_MASK : WCC_EVENT_MASK;
+  int result = brcm_usb_dcmd(WLC_GET_VAR, false, mask,
+                            sizeof("event_msgs") + length);
+  if (result < 0 && length != LEGACY_EVENT_MASK && format_error(result)) {
+    length = LEGACY_EVENT_MASK;
+    memset(mask, 0, sizeof(mask));
+    memcpy(mask, "event_msgs", sizeof("event_msgs"));
+    result = brcm_usb_dcmd(WLC_GET_VAR, false, mask,
+                           sizeof("event_msgs") + length);
+  }
   if (result < 0) return result;
-  if (result < EVENT_MASK_BYTES) return -5;
+  if (result < LEGACY_EVENT_MASK) return -5;
+  if ((unsigned)result < length) length = result;
   static const uint8_t events[] = {
     WLC_EVENT_SET_SSID, WLC_EVENT_DEAUTH, WLC_EVENT_DEAUTH_IND,
     WLC_EVENT_DISASSOC_IND, WLC_EVENT_LINK, WLC_EVENT_ROAM,
@@ -114,13 +136,22 @@ static int enable_events(void) {
   };
   for (unsigned i = 0; i < sizeof(events); i++)
     mask[events[i] / 8] |= 1u << (events[i] % 8);
-  return iovar_set("event_msgs", mask, EVENT_MASK_BYTES);
+  result = iovar_set("event_msgs", mask, length);
+  if (result < 0 && length != LEGACY_EVENT_MASK && format_error(result))
+    result = iovar_set("event_msgs", mask, LEGACY_EVENT_MASK);
+  return result;
 }
 static int start_station(void) {
   if (station.ready) return 0;
   int result = brcm_usb_start();
   if (result < 0) return result;
-  result = enable_events();
+  uint32_t chip = brcm_usb_chip();
+  bool legacy = chip == 43235 || chip == 43236 || chip == 43238;
+  station.legacy_pmk = legacy;
+  uint8_t scan_version[sizeof("scan_ver") + 4] = "scan_ver";
+  result = brcm_usb_dcmd(WLC_GET_VAR, false, scan_version, sizeof(scan_version));
+  station.scan_v2 = result >= 4 && le32(scan_version) >= 2;
+  result = enable_events(legacy);
   if (result < 0) return result;
   result = set_word(WLC_UP, 0);
   if (result < 0) return result;
@@ -132,29 +163,48 @@ static int start_station(void) {
     (void)set_word(WLC_DOWN, 0);
     return result;
   }
+  (void)set_word(WLC_SET_SCAN_PASSIVE_TIME, 120);
   station.ready = true;
   return 0;
 }
 
 /* WLC_SCAN uses a single -1 channel as the firmware abort request. */
-static void scan_parameters(uint8_t *params) {
-  memset(params, 0, 64);
-  memset(params + 36, 0xff, 6); /* Wildcard BSSID. */
-  params[42] = 2; /* Any BSS type. */
-  memset(params + 44, 0xff, 16); /* Default probe count and dwell times. */
+static unsigned scan_parameters(uint8_t *params, bool v2, bool abort) {
+  unsigned size = v2 ? SCAN_V2_BYTES : SCAN_V1_BYTES;
+  unsigned ssid = v2 ? 4 : 0;
+  memset(params, 0, size + (abort ? 4 : 0));
+  if (v2) {
+    put16(params, 2);
+    put16(params + 2, size + (abort ? 2 : 0));
+  }
+  memset(params + ssid + 36, 0xff, 6); /* Wildcard BSSID. */
+  params[ssid + 42] = 2; /* Any BSS type. */
+  memset(params + size - 20, 0xff, 16); /* Default probe and dwell times. */
+  if (abort) {
+    put32(params + size - 4, 1);
+    put16(params + size, UINT16_MAX);
+  }
+  return size + (abort ? 4 : 0);
+}
+static int request_scan(void) {
+  uint8_t request[8 + SCAN_V2_BYTES];
+  put32(request, station.scan_v2 ? 2 : 1);
+  put16(request + 4, 1); /* Start. */
+  put16(request + 6, station.scan_id);
+  unsigned size = scan_parameters(request + 8, station.scan_v2, false);
+  return iovar_set("escan", request, 8 + size);
 }
 static int start_scan(void) {
   int result = start_station();
   if (result < 0) return result;
   if (station.scanning || station.link == JOINING) return -16;
-  uint8_t request[8 + 64];
-  put32(request, 1); /* Escan ABI version. */
-  put16(request + 4, 1); /* Start. */
   if (!++station.scan_id) ++station.scan_id;
-  put16(request + 6, station.scan_id);
-  scan_parameters(request + 8);
   bool power_changed = iovar_word("mpc", 0) == 0;
-  result = iovar_set("escan", request, sizeof(request));
+  result = request_scan();
+  if (station.scan_v2 && format_error(result)) {
+    station.scan_v2 = false;
+    result = request_scan();
+  }
   if (result < 0) {
     if (power_changed) (void)iovar_word("mpc", 1);
     return result;
@@ -167,12 +217,9 @@ static int start_scan(void) {
   return 0;
 }
 static int abort_scan(void) {
-  uint8_t request[68];
-  scan_parameters(request);
-  put32(request + 60, 1); /* One scan-abort channel. */
-  put16(request + 64, UINT16_MAX);
-  put16(request + 66, 0);
-  return brcm_usb_dcmd(WLC_SCAN, true, request, sizeof(request));
+  uint8_t request[SCAN_V2_BYTES + 4];
+  unsigned size = scan_parameters(request, station.scan_v2, true);
+  return brcm_usb_dcmd(WLC_SCAN, true, request, size);
 }
 static void finish_scan(const char *message) {
   station.scanning = false;
@@ -286,7 +333,7 @@ static void scan_event(uint32_t status, const uint8_t *data, unsigned length) {
     record_bss(&candidate);
 }
 
-static int set_psk(const uint8_t *key, unsigned length) {
+static int set_legacy_psk(const uint8_t *key, unsigned length) {
   /* Older Broadcom firmware accepts an ASCII passphrase or 64 hex digits. */
   uint8_t request[4 + PSK_BYTES + 2] = {0}; /* NUL plus native ABI alignment. */
   put16(request, length);
@@ -294,6 +341,62 @@ static int set_psk(const uint8_t *key, unsigned length) {
   if (length) memcpy(request + 4, key, length);
   int result = brcm_usb_dcmd(WLC_SET_WSEC_PMK, true, request, sizeof(request));
   erase(request, sizeof(request));
+  return result;
+}
+
+static unsigned hex_value(unsigned c) {
+  return c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10;
+}
+static void derive_pmk(const struct access_point *ap, const uint8_t *key,
+                       unsigned key_length, uint8_t pmk[PMK_BYTES]) {
+  if (key_length == PSK_BYTES) {
+    for (unsigned i = 0; i < PMK_BYTES; i++)
+      pmk[i] = hex_value(key[i * 2]) * 16 + hex_value(key[i * 2 + 1]);
+    return;
+  }
+
+  /* WPA2-Personal uses PBKDF2-HMAC-SHA1 with the SSID and 4096 rounds. */
+  br_hmac_key_context hmac_key;
+  br_hmac_context hmac;
+  br_hmac_key_init(&hmac_key, &br_sha1_vtable, key, key_length);
+  uint8_t block[br_sha1_SIZE], round[br_sha1_SIZE];
+  for (unsigned offset = 0, index = 1; offset < PMK_BYTES; index++) {
+    uint8_t counter[4] = {0, 0, 0, index};
+    br_hmac_init(&hmac, &hmac_key, 0);
+    br_hmac_update(&hmac, ap->ssid, ap->ssid_length);
+    br_hmac_update(&hmac, counter, sizeof(counter));
+    br_hmac_out(&hmac, round);
+    memcpy(block, round, sizeof(block));
+    for (unsigned i = 1; i < 4096; i++) {
+      br_hmac_init(&hmac, &hmac_key, 0);
+      br_hmac_update(&hmac, round, sizeof(round));
+      br_hmac_out(&hmac, round);
+      for (unsigned j = 0; j < sizeof(block); j++) block[j] ^= round[j];
+    }
+    unsigned count = PMK_BYTES - offset;
+    if (count > sizeof(block)) count = sizeof(block);
+    memcpy(pmk + offset, block, count);
+    offset += count;
+  }
+  erase(&hmac, sizeof(hmac));
+  erase(&hmac_key, sizeof(hmac_key));
+  erase(block, sizeof(block));
+  erase(round, sizeof(round));
+}
+static int set_psk(const struct access_point *ap, const uint8_t *key,
+                   unsigned length) {
+  if (station.legacy_pmk) return set_legacy_psk(key, length);
+  uint8_t request[4 + 128] = {0};
+  if (length) {
+    put16(request, PMK_BYTES);
+    derive_pmk(ap, key, length, request + 4);
+  }
+  int result = brcm_usb_dcmd(WLC_SET_WSEC_PMK, true, request, sizeof(request));
+  erase(request, sizeof(request));
+  if (format_error(result)) {
+    result = set_legacy_psk(key, length);
+    if (result >= 0) station.legacy_pmk = true;
+  }
   return result;
 }
 
@@ -312,7 +415,7 @@ static int read_psk(const char *path, uint8_t key[PSK_BYTES + 2]) {
   return length;
 }
 
-static int configure_authentication(enum security security, const uint8_t *key,
+static int configure_authentication(const struct access_point *ap, const uint8_t *key,
                                     unsigned key_length) {
   static const uint8_t rsn[] = {
     48, 20, 1, 0,               /* RSN version 1. */
@@ -321,12 +424,13 @@ static int configure_authentication(enum security security, const uint8_t *key,
     1, 0, 0, 0x0f, 0xac, 2,     /* PSK. */
     0, 0,
   };
-  bool protected = security == WPA2_PSK;
+  bool protected = ap->security == WPA2_PSK;
   int result = iovar_set("wpaie", rsn, protected ? sizeof(rsn) : 0);
-  if (result == BCME_UNSUPPORTED && !protected) result = 0;
+  if (result == BCME_UNSUPPORTED) result = 0;
   if (result >= 0) result = iovar_word("wpa_auth", protected ? 0x80 : 0);
   if (result >= 0) {
-    result = set_word(WLC_SET_AUTH, 0); /* Open-system 802.11 auth. */
+    /* Open System for 802.11 authentication precedes WPA2 key exchange. */
+    result = set_word(WLC_SET_AUTH, 0);
     if (result == BCME_UNSUPPORTED) result = iovar_word("auth", 0);
   }
   if (result >= 0) result = iovar_word("wsec", protected ? 4 : 0);
@@ -334,7 +438,7 @@ static int configure_authentication(enum security security, const uint8_t *key,
   result = iovar_word("sup_wpa", protected);
   if (result == BCME_UNSUPPORTED && !protected) return 0;
   if (result < 0 || !protected) return result;
-  return set_psk(key, key_length);
+  return set_psk(ap, key, key_length);
 }
 
 static int request_join(const struct access_point *ap) {
@@ -372,7 +476,7 @@ static int service_link(void) {
   }
   if (station.clear_key) {
     station.clear_key = false;
-    (void)set_psk(NULL, 0);
+    (void)set_psk(NULL, NULL, 0);
     (void)iovar_word("sup_wpa", 0);
   }
   return result;
@@ -385,7 +489,7 @@ static int start_join(const struct access_point *ap, const char *key_path) {
   int key_length = key_path ? read_psk(key_path, key) : 0;
   int result = key_length;
   if (key_length >= 0)
-    result = configure_authentication(ap->security, key, key_length);
+    result = configure_authentication(ap, key, key_length);
   erase(key, sizeof(key));
   if (key_length < 0) return result;
   station.peer = *ap;
@@ -493,10 +597,11 @@ static void print_ssid(const struct access_point *ap) {
 }
 static void print_status(void) {
   if (!brcm_usb_attached()) {
-    console_write("No supported Broadcom USB Wi-Fi adapter attached.\n");
+    console_write("No supported FullMAC USB Wi-Fi adapter attached.\n");
     return;
   }
-  console_write("Broadcom BCM43236B; ");
+  console_write(brcm_usb_model());
+  console_write("; ");
   if (!station.ready) console_write("radio off");
   else if (station.link != IDLE) {
     console_write(station.link == CONNECTED ? "connected to " : "joining ");
@@ -579,7 +684,7 @@ void brcm_wifi_command(const char *operation) {
   while (*operation == ' ') operation++;
   if (!*operation || str_eq(operation, "status")) print_status();
   else if (str_eq(operation, "init"))
-    command_result(start_station(), "Broadcom Wi-Fi radio ready.\n");
+    command_result(start_station(), "Wi-Fi radio ready.\n");
   else if (str_eq(operation, "off")) {
     if (!station.ready) {
       print_status();
@@ -588,7 +693,7 @@ void brcm_wifi_command(const char *operation) {
     int result = set_word(WLC_DOWN, 0);
     if (result >= 0) {
       if (station.peer.security == WPA2_PSK) {
-        (void)set_psk(NULL, 0);
+        (void)set_psk(NULL, NULL, 0);
         (void)iovar_word("sup_wpa", 0);
       }
       station.scanning = false;
@@ -597,7 +702,7 @@ void brcm_wifi_command(const char *operation) {
       brcm_wifi_detached();
       station.scan_id = scan_id;
     }
-    command_result(result, "Broadcom Wi-Fi radio off.\n");
+    command_result(result, "Wi-Fi radio off.\n");
   } else if (str_eq(operation, "scan"))
     command_result(start_scan(), "Wi-Fi scan started. Check wifi list.\n");
   else if (str_eq(operation, "list")) list_networks();

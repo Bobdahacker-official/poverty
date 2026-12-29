@@ -13,6 +13,10 @@ bool disk_register(const struct block_device *disk) {
   registered = *disk;
   return true;
 }
+void disk_detach_usb(unsigned unit) {
+  assert(registered.sectors && registered.backend == 4 && unit == registered.unit);
+  registered.sectors = 0;
+}
 bool usb_control(unsigned address, bool low, unsigned packet, uint8_t type,
                  uint8_t request, uint16_t value, uint16_t index, uint16_t size,
                  bool input) {
@@ -118,5 +122,14 @@ int main(void) {
   faults = 0;
   assert(usb_storage_transfer(0, 0, data, false));
   puts("PASS USB malformed status/tag/residue rejection and reset recovery");
+  usb_storage_detach(129);
+  assert(registered.sectors && units[0].ready);
+  usb_storage_detach(2);
+  assert(!registered.sectors && !units[0].registered);
+  assert(!usb_storage_transfer(0, 0, data, false));
+  usb_storage_detach(2);
+  assert(usb_storage_attach(2, 8, 3, 1, 2, 64, 64));
+  assert(registered.unit == 0 && registered.sectors == 16);
+  puts("PASS USB detach isolates addresses and reuses the freed unit");
   return 0;
 }

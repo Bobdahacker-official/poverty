@@ -2784,6 +2784,8 @@ static void bluetooth_peer_list(enum bluetooth_scan_mode mode, bool can_pair) {
   bool classic = mode == BT_SCAN_CLASSIC;
   struct bluetooth_peer peers[24];
   unsigned count = usb_bluetooth_peers(mode, peers, 24);
+  if (!count) return;
+  heading(classic ? "Classic devices" : "LE advertisements");
   for (unsigned i = 0; i < count; i++) {
     const struct bluetooth_peer *peer = &peers[i];
     char address[18], value[32], signal[48] = "";
@@ -2794,7 +2796,7 @@ static void bluetooth_peer_list(enum bluetooth_scan_mode mode, bool can_pair) {
       address[n * 3 + 1] = hex[octet & 15];
       address[n * 3 + 2] = n == 5 ? 0 : ':';
     }
-    nk_layout_row_dynamic(&ui, 28, classic ? 4 : 3);
+    nk_layout_row_dynamic(&ui, classic ? 44 : 28, classic ? 4 : 3);
     nk_label(&ui, peer->name[0] ? peer->name : "Unnamed device", NK_TEXT_LEFT);
     nk_label(&ui, address, NK_TEXT_LEFT);
     if (peer->rssi == 127)
@@ -2812,29 +2814,36 @@ static void bluetooth_peer_list(enum bluetooth_scan_mode mode, bool can_pair) {
   }
 }
 static void bluetooth_view(void) {
-  heading("Bluetooth");
+  static bool le_first;
   static const char *states[] = {
       "No compatible USB Bluetooth controller", "Ready", "Starting discovery",
       "Discovering nearby devices", "Stopping discovery", "Bluetooth discovery failed"};
   enum bluetooth_scan_state state = usb_bluetooth_state();
   unsigned pairing = usb_bluetooth_pair_state(NULL, NULL);
   bool scan_idle = state == BT_IDLE || state == BT_FAILED;
-  bool can_scan = scan_idle && (pairing == BT_PAIR_IDLE || pairing == BT_PAIR_FAILED);
+  /* Keep comparison codes and confirmation actions together on compact screens. */
+  if (pairing != BT_PAIR_IDLE && pairing != BT_PAIR_FAILED) {
+    bluetooth_pair_view(scan_idle);
+    return;
+  }
+  bool can_scan = scan_idle;
   nk_layout_row_dynamic(&ui, 28, 1);
   caption(states[state < sizeof(states) / sizeof(states[0]) ? state : BT_MISSING]);
   nk_layout_row_dynamic(&ui, 34, 3);
-  if (quiet_button("Find Classic devices", "Put your device in pairing mode first", can_scan))
-    usb_bluetooth_scan(BT_SCAN_CLASSIC);
-  if (quiet_button("Scan LE", "Listen for nearby Bluetooth LE advertisements", can_scan))
-    usb_bluetooth_scan(BT_SCAN_LE);
+  if (quiet_button("Find Classic devices", "Put your device in pairing mode first", can_scan) &&
+      usb_bluetooth_scan(BT_SCAN_CLASSIC))
+    le_first = false;
+  if (quiet_button("Scan LE", "Listen for nearby Bluetooth LE advertisements", can_scan) &&
+      usb_bluetooth_scan(BT_SCAN_LE))
+    le_first = true;
   if (quiet_button("Stop discovery", "Stop Bluetooth discovery",
                    state == BT_STARTING || state == BT_SCANNING))
     usb_bluetooth_scan(BT_SCAN_OFF);
-  bluetooth_pair_view(scan_idle);
-  heading("Classic devices");
+  /* Newly discovered peers take priority over manual address entry. */
+  if (le_first) bluetooth_peer_list(BT_SCAN_LE, false);
   bluetooth_peer_list(BT_SCAN_CLASSIC, can_scan);
-  heading("LE advertisements");
-  bluetooth_peer_list(BT_SCAN_LE, false);
+  if (!le_first) bluetooth_peer_list(BT_SCAN_LE, false);
+  bluetooth_pair_view(scan_idle);
 }
 static void network_view(void) {
   static bool showing_bluetooth;
@@ -4526,7 +4535,7 @@ static void application(unsigned id) {
   nk_set_user_data(&ui, nk_handle_id(id + 1));
   nk_flags flags = NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_SCALABLE |
                    NK_WINDOW_TITLE;
-  if (height >= 600)
+  if (height >= 600 && id != NETWORK)
     flags |= NK_WINDOW_NO_SCROLLBAR;
   bool control_press = false;
   for (unsigned control = 0; control < 3; control++)

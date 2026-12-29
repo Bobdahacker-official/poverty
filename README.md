@@ -98,9 +98,20 @@ System Monitor has live process and performance views, per-process CPU samples, 
 
 ## Networking
 
-Native USB Wi-Fi targets Broadcom BCM43236B-family adapters on xHCI, including
-the Linksys AE2500 (`13b1:0039`) and Broadcom `0a5c:bd17` with revision 3
-silicon. Run these commands in the Magenta terminal or Avalanche console.
+Avalanche drives these USB FullMAC Wi-Fi families through xHCI. The kernel
+selects firmware using the chip and revision reported by the boot ROM.
+
+| Wi-Fi chip | USB vendor and product IDs |
+| --- | --- |
+| BCM43143 | `0a5c:bd1e` |
+| BCM43235, BCM43236, BCM43238 (revision 3) | `0a5c:bd17`, Linksys AE2500 `13b1:0039` |
+| BCM43242 | `0a5c:bd1f`, LG `043e:3101` |
+| BCM43566, BCM43569 | `0a5c:bd27` |
+| Cypress CYW4373 | `04b4:bd29` |
+
+A device that already has firmware running can appear as `0a5c:0bdc` or
+`04b4:0bdc`. The driver checks its chip and revision before using it.
+Run these commands in the Magenta terminal or Avalanche console.
 
 ```text
 wifi scan
@@ -113,21 +124,38 @@ wifi disconnect
 Use the row number from `wifi list`. For WPA2-Personal with CCMP, pass the path
 to a file holding the passphrase or a 64-digit hexadecimal PSK. For example,
 run `wifi join 1 /wifi-key.txt`. The command reads the key for this join and
-leaves the file in place. The firmware handles association and WPA2.
+leaves the file in place. The driver waits for both association and
+successful firmware authentication before enabling a WPA2 link.
 Avalanche starts DHCP after the Wi-Fi link comes up and returns to the
 previous Ethernet adapter when the link closes. Run `netdiag` to check the
 active adapter and lease. [Driver and firmware sources](avalanche/vendor/brcmfmac/UPSTREAM.md).
 
-`make test-wifi` exercises the firmware transport and station state machine.
-`make test-wifi-qemu` uses a simulated Broadcom peer to test hot-plug,
-association and DHCP through the running kernel. It requires QEMU with USB
-redirection support.
+`make test-wifi`, `make test-bluetooth` and `make test-xhci` exercise the
+driver protocols, firmware selection and DMA layout. `make test-wifi-qemu`
+boots the kernel with five simulated USB adapters, including a composite
+device. It checks firmware transfers, control pipe recovery, re-enumeration,
+open and WPA2 association, DHCP, ARP and ICMP echo. `make test-bluetooth-qemu`
+uses the desktop to scan LE advertisements, find a Classic peer, confirm
+the pairing number and disconnect. Both QEMU tests use USB redirection.
 
 `wifi rtl status`, `wifi rtl init`, and `wifi rtl off` manage the separate
 RTL8811CU/RTL8821CU hardware bootstrap. That driver provides USB enumeration,
 power control, factory calibration reads, and firmware upload. [Realtek driver sources](avalanche/vendor/rtw88/UPSTREAM.md).
 
 Network can switch to a compatible USB CDC-ECM Ethernet adapter or tethering device connected through xHCI. Switching adapters starts a fresh IPv4 DHCP lease. USB tethering supplies Ethernet frames to Magenta and does not configure the tethering device's Wi-Fi.
+
+Bluetooth uses a USB HCI interface with interrupt IN, bulk IN and bulk OUT
+endpoints. The driver can use a dedicated adapter or a Bluetooth interface
+on a supported Wi-Fi combo device. It loads
+[Realtek firmware](avalanche/vendor/rtl_bt/NOTICE) for these USB controllers
+when their HCI and ROM versions match.
+
+| Family | Controller models |
+| --- | --- |
+| RTL8723 and RTL8761 | RTL8723AU, RTL8723BU, RTL8723DU, RTL8761AU, RTL8761BU |
+| RTL8821 and RTL8822 | RTL8821AU, RTL8821CU, RTL8822BU, RTL8822CU |
+| RTL8851 and RTL8852 | RTL8851BU, RTL8852AU, RTL8852BU, RTL8852CU, RTL8852BTU |
+| RTL8922 | RTL8922AU |
 
 **Network → Bluetooth → Find Classic devices** discovers nearby Bluetooth Classic devices with a compatible USB HCI controller. Put the peer in pairing mode, choose **Pair** in its result row, and respond to the confirmation prompt. Manual Classic address entry remains available. The LE scan lists nearby advertisements separately. Pairing keys are retained for the current boot. **Music → Bluetooth Audio** streams pre-encoded, constant-format SBC files to a paired A2DP sink.
 

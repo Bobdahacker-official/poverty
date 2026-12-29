@@ -11,10 +11,19 @@ static const uint8_t rsn_ie[] = {
   1, 0, 0, 0x0f, 0xac, 2, 0, 0
 };
 static const char passphrase[] = "synthetic passphrase";
+static const char hex_psk[] = "7321cf67cf2122fe0ea7b033faf972b0e0e87587388981739664680f0b5c4bc8";
+static const uint8_t expected_pmk[] = {
+  0x73, 0x21, 0xcf, 0x67, 0xcf, 0x21, 0x22, 0xfe,
+  0x0e, 0xa7, 0xb0, 0x33, 0xfa, 0xf9, 0x72, 0xb0,
+  0xe0, 0xe8, 0x75, 0x87, 0x38, 0x89, 0x81, 0x73,
+  0x96, 0x64, 0x68, 0x0f, 0x0b, 0x5c, 0x4b, 0xc8,
+};
 static bool attached = true, radio_up, supplicant, fail_join, legacy_join;
+static bool reject_v2, reject_modern_pmk, use_legacy_mask;
 static unsigned starts, aborts, disassociations, pmk_sets, pmk_clears, joins;
+static unsigned v2_scans, v2_aborts, raw_pmks, raw_attempts, legacy_masks;
 static uint16_t sync_id;
-static uint32_t ticks;
+static uint32_t ticks, chip = 43236;
 static char console[8192];
 static unsigned used;
 static const char *key_file_content = passphrase;
@@ -57,6 +66,10 @@ int fs_read(const char *path, void *buffer, uint32_t capacity) {
   return length;
 }
 bool brcm_usb_attached(void) { return attached; }
+uint32_t brcm_usb_chip(void) { return chip; }
+const char *brcm_usb_model(void) {
+  return chip == 43236 ? "Broadcom BCM43236B" : "Cypress CYW4373";
+}
 int brcm_usb_start(void) {
   if (!attached) return -19;
   starts++;
@@ -66,10 +79,19 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
   uint8_t *data = payload;
   assert(attached);
   if (!set) {
-    assert(command == 262 && size == 27 && !strcmp(payload, "event_msgs"));
+    assert(command == 262);
+    if (!strcmp(payload, "scan_ver")) {
+      assert(size == 13);
+      if (chip == 43236) return -23;
+      put32(data, 2);
+      return 4;
+    }
+    assert(size == (chip == 43236 ? 27u : 38u));
+    assert(!strcmp(payload, "event_msgs"));
     memset(data, 0, size);
     data[15] = 0x10;
-    return 16;
+    data[24] = 0x80;
+    return chip == 43236 ? 16 : 25;
   }
   switch (command) {
   case 2:
@@ -93,8 +115,16 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
     joins++;
     break;
   case 50:
-    assert(radio_up && size == 68 && get32(data + 60) == 1);
-    assert(get16(data + 64) == 0xffff);
+    assert(radio_up);
+    if (size == 76) {
+      assert(get16(data) == 2 && get16(data + 2) == 74);
+      assert(get32(data + 68) == 1 && get16(data + 72) == 0xffff);
+      assert(!get16(data + 74));
+      v2_aborts++;
+    } else {
+      assert(size == 68 && get32(data + 60) == 1);
+      assert(get16(data + 64) == 0xffff);
+    }
     aborts++;
     break;
   case 52:
@@ -108,22 +138,40 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
   case 187:
     assert(radio_up && size == 4 && get32(data) == 40);
     break;
+  case 258:
+    assert(radio_up && size == 4 && get32(data) == 120);
+    break;
   case 263: {
     unsigned name = strlen(payload) + 1;
     size -= name;
     if (!strcmp(payload, "event_msgs")) {
-      assert(size == 16 && data[name] == 0x61 && data[name + 1] == 0x10);
+      assert((size == 16 || (size == 25 && chip != 43236)) &&
+             data[name] == 0x61 && data[name + 1] == 0x10);
       assert(data[name + 2] == 9 && data[name + 5] == 0x40);
       assert(data[name + 8] == 0x20 && data[name + 15] == 0x10);
+      if (size == 25) {
+        assert(data[name + 24] == 0x80);
+        if (use_legacy_mask) return -15;
+      } else if (chip != 43236) legacy_masks++;
     } else if (!strcmp(payload, "mpc"))
       assert(size == 4 && get32(data + name) <= 1);
     else if (!strcmp(payload, "escan")) {
       const uint8_t *params = data + name;
-      assert(radio_up && size == 72 && get32(params) == 1);
+      assert(radio_up);
       assert(get16(params + 4) == 1);
-      assert(params[44] == 0xff && params[49] == 0xff && params[50] == 2);
-      assert(get32(params + 52) == UINT32_MAX && get32(params + 64) == UINT32_MAX);
-      assert(!get32(params + 68));
+      if (get32(params) == 2) {
+        assert(size == 80 && get16(params + 8) == 2 && get16(params + 10) == 72);
+        assert(params[48] == 0xff && params[53] == 0xff && params[54] == 2);
+        assert(!get32(params + 56) && get32(params + 60) == UINT32_MAX);
+        assert(get32(params + 72) == UINT32_MAX && !get32(params + 76));
+        v2_scans++;
+        if (reject_v2) return -37;
+      } else {
+        assert(size == 72 && get32(params) == 1);
+        assert(params[44] == 0xff && params[49] == 0xff && params[50] == 2);
+        assert(get32(params + 52) == UINT32_MAX && get32(params + 64) == UINT32_MAX);
+        assert(!get32(params + 68));
+      }
       sync_id = get16(params + 6);
       assert(sync_id);
     } else if (!strcmp(payload, "wpaie")) {
@@ -152,8 +200,20 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
     break;
   }
   case 268: {
-    assert(size == 70 && get16(data + 2) == 1);
     unsigned length = get16(data);
+    if (size == 132) {
+      assert(chip != 43236 && !get16(data + 2));
+      raw_attempts++;
+      if (reject_modern_pmk) return -15;
+      if (length) {
+        assert(supplicant && length == sizeof(expected_pmk));
+        assert(!memcmp(data + 4, expected_pmk, sizeof(expected_pmk)));
+        raw_pmks++;
+      } else pmk_clears++;
+      for (unsigned i = 4 + length; i < size; i++) assert(!data[i]);
+      break;
+    }
+    assert(size == 70 && get16(data + 2) == 1);
     if (length) {
       assert(supplicant && length == strlen(passphrase));
       assert(!memcmp(data + 4, passphrase, length));
@@ -230,7 +290,7 @@ static void command(const char *input, const char *expected) {
   console[0] = 0;
   brcm_wifi_command(input);
   assert(strstr(console, expected));
-  assert(!strstr(console, passphrase));
+  assert(!strstr(console, passphrase) && !strstr(console, hex_psk));
 }
 
 int main(void) {
@@ -310,6 +370,49 @@ int main(void) {
   attached = radio_up = false;
   command("status", "No supported");
 
-  puts("PASS Broadcom station: firmware scan, open/WPA2 join, deadlines, and recovery");
+  /* A newer FullMAC image reports scan ABI v2 and a longer event mask. */
+  attached = true;
+  chip = 0x4373;
+  legacy_join = false;
+  command("scan", "started");
+  ticks += 2001;
+  brcm_wifi_poll();
+  assert(aborts == 2 && v2_scans == 1 && v2_aborts == 1);
+  command("scan", "started");
+  scan_result(wpa_bssid, "Home", true, sync_id, -42, false);
+  scan_complete(0, sync_id);
+  command("list", "WPA2-PSK/CCMP");
+  key_file_content = passphrase;
+  command("join 1 my key", "started");
+  link_event(0, 0, 0, wpa_bssid);
+  link_event(46, 6, 0, wpa_bssid);
+  assert(brcm_wifi_connected() && raw_pmks == 1);
+  command("status", "Cypress CYW4373; connected");
+  command("disconnect", "disconnected");
+
+  key_file_content = hex_psk;
+  command("join 1 my key", "started");
+  assert(raw_pmks == 2);
+  command("off", "radio off");
+  assert(!brcm_wifi_connected() && !radio_up);
+
+  /* Firmware errors on newer wire layouts fall back once to the legacy ABI. */
+  reject_v2 = reject_modern_pmk = use_legacy_mask = true;
+  command("scan", "started");
+  assert(v2_scans == 3 && legacy_masks == 1);
+  scan_result(wpa_bssid, "Home", true, sync_id, -41, false);
+  scan_complete(0, sync_id);
+  key_file_content = passphrase;
+  unsigned previous_attempts = raw_attempts;
+  unsigned previous_legacy_sets = pmk_sets;
+  command("join 1 my key", "started");
+  assert(raw_attempts == previous_attempts + 1 && pmk_sets == previous_legacy_sets + 1);
+  command("disconnect", "disconnected");
+  assert(raw_attempts == previous_attempts + 1 && !supplicant);
+  command("scan", "started");
+  assert(v2_scans == 3);
+  command("off", "radio off");
+
+  puts("PASS Broadcom station: scan v1/v2, open/WPA2, legacy/raw PMK, deadlines, recovery");
   return 0;
 }

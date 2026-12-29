@@ -661,7 +661,7 @@ void net_info(void) {
                 : nic == PCNET   ? "AMD PCnet"
                 : nic == RGE ? "Realtek RTL8125/8126/8127"
                 : nic == RTL8169 ? "Realtek RTL8169/8168"
-                : nic == USB_WIFI ? "Broadcom USB Wi-Fi"
+                : nic == USB_WIFI ? brcm_usb_model()
                 : nic == USB_ECM ? "USB CDC Ethernet"
                                  : "none supported");
   console_write(" MAC ");
@@ -697,7 +697,7 @@ void net_snapshot(struct network_info *out) {
                      : nic == PCNET   ? "AMD PCnet"
                 : nic == RGE ? "Realtek RTL8125/8126/8127"
                 : nic == RTL8169 ? "Realtek RTL8169/8168"
-                : nic == USB_WIFI ? "Broadcom USB Wi-Fi"
+                : nic == USB_WIFI ? brcm_usb_model()
                 : nic == USB_ECM ? "USB CDC Ethernet"
                                       : "No Ethernet adapter";
   memcpy(out->adapter, name, strlen(name) + 1);
