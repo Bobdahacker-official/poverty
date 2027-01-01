@@ -73,16 +73,16 @@ static void classic_reports(void) {
   const uint8_t normal[] = {
       0x02, 29, 2,
       1, 2, 3, 4, 5, 6, 1, 0, 0, 4, 4, 0x20, 0xcd, 0x12,
-      6, 5, 4, 3, 2, 1, 2, 0, 0, 4, 4, 0x20, 0xad, 0x13
+      6, 5, 4, 3, 2, 1, 2, 0, 0, 0x40, 5, 0, 0xad, 0x13
   };
   const uint8_t rssi[] = {
-      0x22, 15, 1, 6, 5, 4, 3, 2, 1, 2, 0, 4, 4, 0x20, 0xaf, 0x13, -74
+      0x22, 15, 1, 6, 5, 4, 3, 2, 1, 2, 0, 0x80, 5, 0, 0xaf, 0x13, -74
   };
   const uint8_t rssi_legacy[] = {
-      0x22, 16, 1, 6, 5, 4, 3, 2, 1, 1, 0, 0, 4, 4, 0x20, 0xb0, 0x13, -69
+      0x22, 16, 1, 6, 5, 4, 3, 2, 1, 1, 0, 0, 0xc0, 5, 0, 0xb0, 0x13, -69
   };
   const uint8_t extended[257] = {
-      0x2f, 255, 1, 1, 2, 3, 4, 5, 6, 1, 0, 4, 4, 0x20, 0x33, 0x21, -49,
+      0x2f, 255, 1, 1, 2, 3, 4, 5, 6, 1, 0, 0xc0, 4, 0x20, 0x33, 0x21, -49,
       5, 8, 'H', 'e', 'a', 'd',
       9, 9, 'H', 'e', 'a', 'd', 's', 'e', 't', 's',
   };
@@ -92,11 +92,16 @@ static void classic_reports(void) {
   assert(usb_bluetooth_peers(BT_SCAN_CLASSIC, peers, 3) == 2);
   assert(peers[0].rssi == 127 && memcmp(peers[0].address, peer_a, 6) == 0);
   assert(peers[1].rssi == 127 && memcmp(peers[1].address, peer_b, 6) == 0);
+  assert(bluetooth_discovery_hid(peer_a) == 0);
+  assert(bluetooth_discovery_hid(peer_b) == 0x40);
   bluetooth_discovery_event(rssi, sizeof(rssi));
+  assert(bluetooth_discovery_hid(peer_b) == 0x80);
   assert(usb_bluetooth_peers(BT_SCAN_CLASSIC, peers, 3) == 2);
   assert(peers[1].rssi == -74);
   bluetooth_discovery_event(rssi_legacy, sizeof(rssi_legacy));
+  assert(bluetooth_discovery_hid(peer_b) == 0xc0);
   bluetooth_discovery_event(extended, sizeof(extended));
+  assert(bluetooth_discovery_hid(peer_a) == 0);
   inquiry_complete(0);
   assert(usb_bluetooth_state() == BT_IDLE);
   assert(usb_bluetooth_peers(BT_SCAN_CLASSIC, peers, 3) == 2);

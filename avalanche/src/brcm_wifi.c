@@ -5,7 +5,7 @@
  */
 #include "brcm_wifi.h"
 #include "brcm_usb.h"
-#include "../vendor/bearssl/bearssl_hmac.h"
+#include "wpa2.h"
 
 enum {
   WLC_UP = 2, WLC_DOWN = 3, WLC_SET_INFRA = 20, WLC_SET_AUTH = 22,
@@ -15,7 +15,8 @@ enum {
   WLC_GET_VAR = 262,
   WLC_SET_VAR = 263, WLC_SET_WSEC_PMK = 268,
   WLC_EVENT_SET_SSID = 0, WLC_EVENT_DEAUTH = 5, WLC_EVENT_DEAUTH_IND = 6,
-  WLC_EVENT_DISASSOC_IND = 12, WLC_EVENT_LINK = 16, WLC_EVENT_ROAM = 19,
+  WLC_EVENT_DISASSOC = 11, WLC_EVENT_DISASSOC_IND = 12,
+  WLC_EVENT_LINK = 16, WLC_EVENT_ROAM = 19,
   WLC_EVENT_PSK_SUP = 46, WLC_EVENT_ESCAN = 69,
   EVENT_SUCCESS = 0, EVENT_NO_NETWORKS = 3, EVENT_PARTIAL = 8,
   SUP_COMPLETED = 6, SUP_TIMEOUT = 7,
@@ -23,6 +24,7 @@ enum {
   LEGACY_EVENT_MASK = 16, WCC_EVENT_MASK = 27,
   SCAN_V1_BYTES = 64, SCAN_V2_BYTES = 72,
   SCAN_TICKS = 2000, JOIN_TICKS = 3000,
+  RETRY_MIN = 100, RETRY_MAX = 6000, KEY_PATH_BYTES = 256,
   MAX_APS = 64, SSID_BYTES = 32, PSK_BYTES = 64, PMK_BYTES = 32,
   BCME_BADARG = -2, BCME_BUFTOOSHORT = -14, BCME_BUFTOOLONG = -15,
   BCME_UNSUPPORTED = -23, BCME_VERSION = -37,
@@ -45,10 +47,33 @@ static struct {
   uint16_t scan_id;
   uint32_t scan_deadline, join_deadline;
   bool ready, scanning, scan_abort, scan_power_restore;
-  bool scan_v2, legacy_pmk;
+  bool scan_v2, legacy_pmk, scan_success, peer_directed;
+  uint8_t scan_ssid[SSID_BYTES], scan_length;
+  char key_path[KEY_PATH_BYTES];
+  int key_disk;
   bool associated, authorized, clear_key, disassociate;
   const char *scan_status, *link_status;
 } station;
+
+/* Stable disk layout. Never serialize the working station or key material. */
+static const char profile_path[] = "/wifi-profile";
+struct profile {
+  uint8_t magic[4], ssid[SSID_BYTES], bssid[6];
+  uint8_t length, security, directed, reserved[3];
+  char key_path[KEY_PATH_BYTES];
+  uint8_t checksum[4];
+};
+_Static_assert(sizeof(struct profile) == 308, "Wi-Fi profile layout");
+
+/* Firmware startup can detach the USB device and recursively run net_poll.
+ * Keep the saved policy and the service guard independent of the adapter. */
+static bool busy;
+static struct {
+  struct profile saved;
+  int disk, error;
+  bool enabled, selecting, waiting;
+  uint32_t delay, retry_at;
+} autojoin;
 
 static uint16_t le16(const uint8_t *p) {
   return (uint16_t)p[0] | (uint16_t)p[1] << 8;
@@ -88,6 +113,95 @@ static bool station_address(const uint8_t *address) {
 }
 static bool due(uint32_t now, uint32_t deadline) {
   return (int32_t)(now - deadline) >= 0;
+}
+
+static bool matches_ssid(const struct access_point *ap, const uint8_t *ssid,
+                         unsigned length) {
+  if (ap->ssid_length != length) return false;
+  for (unsigned i = 0; i < length; i++)
+    if (ap->ssid[i] != ssid[i]) return false;
+  return true;
+}
+static uint32_t profile_crc(const struct profile *p) {
+  return crc32(p, sizeof(*p) - sizeof(p->checksum));
+}
+static bool valid_profile(const struct profile *p) {
+  if (le32(p->magic) != 0x01494657 || le32(p->checksum) != profile_crc(p) ||
+      !p->length || p->length > SSID_BYTES || !station_address(p->bssid) ||
+      p->directed > 1 || p->security > WPA2_PSK ||
+      p->key_path[KEY_PATH_BYTES - 1]) return false;
+  return (p->security == WPA2_PSK) == (p->key_path[0] != 0);
+}
+static void set_autojoin(bool enable) {
+  autojoin.enabled = enable;
+  autojoin.waiting = autojoin.selecting = false;
+  autojoin.error = 0;
+  autojoin.delay = RETRY_MIN;
+}
+static void retry_join(int error) {
+  autojoin.error = error;
+  autojoin.waiting = true;
+  autojoin.selecting = false;
+  autojoin.retry_at = clock_ticks() + autojoin.delay;
+  autojoin.delay *= 2;
+  if (autojoin.delay > RETRY_MAX) autojoin.delay = RETRY_MAX;
+}
+void brcm_wifi_profiles_init(void) {
+  if (busy) return;
+  busy = true;
+  memset(&autojoin, 0, sizeof(autojoin));
+  autojoin.disk = fs_mounted_disk();
+  struct profile p;
+  if (autojoin.disk >= 0 && fs_read(profile_path, &p, sizeof(p)) == sizeof(p) &&
+      valid_profile(&p)) {
+    autojoin.saved = p;
+    set_autojoin(true);
+  }
+  busy = false;
+}
+static int save_profile(void) {
+  if (station.link != CONNECTED) return -107;
+  int disk = fs_mounted_disk();
+  if (disk < 0 || (station.peer.security == WPA2_PSK && disk != station.key_disk))
+    return -19;
+  struct profile p = {0};
+  put32(p.magic, 0x01494657); /* WFI, version 1. */
+  p.length = station.peer.ssid_length;
+  memcpy(p.ssid, station.peer.ssid, p.length);
+  memcpy(p.bssid, station.peer.bssid, sizeof(p.bssid));
+  p.security = station.peer.security;
+  p.directed = station.peer_directed;
+  memcpy(p.key_path, station.key_path, strlen(station.key_path) + 1);
+  put32(p.checksum, profile_crc(&p));
+
+  /* A file already at this path may be unrelated, including a key file. */
+  int size = fs_size(profile_path);
+  if (size != -1 && size != -2) {
+    if (size < 0) return size;
+    struct profile old;
+    if (size != sizeof(old) || fs_read(profile_path, &old, sizeof(old)) != size ||
+        !valid_profile(&old)) return -17;
+  }
+  int result = fs_write(profile_path, &p, sizeof(p));
+  if (result < 0) return result;
+  if (!disk_flush(disk)) return -5;
+  autojoin.saved = p;
+  autojoin.disk = disk;
+  set_autojoin(true);
+  return 0;
+}
+static int forget_profile(void) {
+  if (!autojoin.saved.length) return -2;
+  set_autojoin(false);
+  if (fs_mounted_disk() != autojoin.disk) return -19;
+  struct profile current;
+  if (fs_read(profile_path, &current, sizeof(current)) != sizeof(current) ||
+      !valid_profile(&current) ||
+      le32(current.checksum) != le32(autojoin.saved.checksum)) return -5;
+  int result = fs_remove(profile_path);
+  if (result < 0) return result;
+  memset(&autojoin, 0, sizeof(autojoin));
+  return disk_flush(fs_mounted_disk()) ? 0 : -5;
 }
 
 static int set_word(uint32_t command, uint32_t value) {
@@ -131,7 +245,7 @@ static int enable_events(bool legacy) {
   if ((unsigned)result < length) length = result;
   static const uint8_t events[] = {
     WLC_EVENT_SET_SSID, WLC_EVENT_DEAUTH, WLC_EVENT_DEAUTH_IND,
-    WLC_EVENT_DISASSOC_IND, WLC_EVENT_LINK, WLC_EVENT_ROAM,
+    WLC_EVENT_DISASSOC, WLC_EVENT_DISASSOC_IND, WLC_EVENT_LINK, WLC_EVENT_ROAM,
     WLC_EVENT_PSK_SUP, WLC_EVENT_ESCAN,
   };
   for (unsigned i = 0; i < sizeof(events); i++)
@@ -186,30 +300,40 @@ static unsigned scan_parameters(uint8_t *params, bool v2, bool abort) {
   }
   return size + (abort ? 4 : 0);
 }
-static int request_scan(void) {
+static int request_scan(const uint8_t *ssid, unsigned length) {
   uint8_t request[8 + SCAN_V2_BYTES];
   put32(request, station.scan_v2 ? 2 : 1);
   put16(request + 4, 1); /* Start. */
   put16(request + 6, station.scan_id);
   unsigned size = scan_parameters(request + 8, station.scan_v2, false);
+  /* A zero SSID count in channel_num selects the fixed SSID field. */
+  if (length) {
+    uint8_t *field = request + (station.scan_v2 ? 12 : 8);
+    put32(field, length);
+    memcpy(field + 4, ssid, length);
+  }
   return iovar_set("escan", request, 8 + size);
 }
-static int start_scan(void) {
+static int start_scan(const uint8_t *ssid, unsigned length) {
+  if (length > SSID_BYTES) return -22;
   int result = start_station();
   if (result < 0) return result;
   if (station.scanning || station.link == JOINING) return -16;
   if (!++station.scan_id) ++station.scan_id;
   bool power_changed = iovar_word("mpc", 0) == 0;
-  result = request_scan();
+  result = request_scan(ssid, length);
   if (station.scan_v2 && format_error(result)) {
     station.scan_v2 = false;
-    result = request_scan();
+    result = request_scan(ssid, length);
   }
   if (result < 0) {
     if (power_changed) (void)iovar_word("mpc", 1);
     return result;
   }
   station.count = 0;
+  station.scan_success = false;
+  station.scan_length = length;
+  if (length) memcpy(station.scan_ssid, ssid, length);
   station.scanning = true;
   station.scan_power_restore = power_changed;
   station.scan_deadline = clock_ticks() + SCAN_TICKS;
@@ -234,33 +358,6 @@ static void service_scan(void) {
     station.scan_power_restore = false;
     (void)iovar_word("mpc", 1);
   }
-}
-
-static bool rsn_suite(const uint8_t *p, unsigned suite) {
-  return p[0] == 0 && p[1] == 0x0f && p[2] == 0xac && p[3] == suite;
-}
-static bool rsn_list(const uint8_t **data, unsigned *remaining,
-                     unsigned suite) {
-  const uint8_t *p = *data;
-  if (*remaining < 2) return false;
-  unsigned count = le16(p);
-  unsigned bytes = 2 + count * 4;
-  if (!count || bytes > *remaining) return false;
-  bool supported = false;
-  for (unsigned i = 0; i < count; i++)
-    if (rsn_suite(p + 2 + i * 4, suite)) supported = true;
-  *data = p + bytes;
-  *remaining -= bytes;
-  return supported;
-}
-static bool wpa2_ccmp_psk(const uint8_t *data, unsigned length) {
-  if (length < 6 || le16(data) != 1 || !rsn_suite(data + 2, 4)) return false;
-  data += 6;
-  length -= 6;
-  if (!rsn_list(&data, &length, 4) || !rsn_list(&data, &length, 2))
-    return false;
-  /* This firmware path uses WPA2 PSK with CCMP and no required PMF. */
-  return !length || (length >= 2 && !(le16(data) & (1u << 6)));
 }
 
 static bool read_bss(const uint8_t *data, unsigned size, struct access_point *ap) {
@@ -321,6 +418,7 @@ static void scan_event(uint32_t status, const uint8_t *data, unsigned length) {
   if (!station.scanning) return;
   if (length >= ESCAN_HEADER && le16(data + 8) != station.scan_id) return;
   if (status != EVENT_PARTIAL) {
+    station.scan_success = status == EVENT_SUCCESS;
     finish_scan(status == EVENT_SUCCESS ? "complete" : "firmware ended the scan");
     return;
   }
@@ -329,7 +427,9 @@ static void scan_event(uint32_t status, const uint8_t *data, unsigned length) {
   if (size < ESCAN_HEADER + BSS_INFO_SIZE || size > length ||
       le16(data + 10) != 1) return;
   struct access_point candidate = {0};
-  if (read_bss(data + ESCAN_HEADER, size - ESCAN_HEADER, &candidate))
+  if (read_bss(data + ESCAN_HEADER, size - ESCAN_HEADER, &candidate) &&
+      (!station.scan_length ||
+       matches_ssid(&candidate, station.scan_ssid, station.scan_length)))
     record_bss(&candidate);
 }
 
@@ -344,52 +444,13 @@ static int set_legacy_psk(const uint8_t *key, unsigned length) {
   return result;
 }
 
-static unsigned hex_value(unsigned c) {
-  return c >= '0' && c <= '9' ? c - '0' : (c | 32) - 'a' + 10;
-}
-static void derive_pmk(const struct access_point *ap, const uint8_t *key,
-                       unsigned key_length, uint8_t pmk[PMK_BYTES]) {
-  if (key_length == PSK_BYTES) {
-    for (unsigned i = 0; i < PMK_BYTES; i++)
-      pmk[i] = hex_value(key[i * 2]) * 16 + hex_value(key[i * 2 + 1]);
-    return;
-  }
-
-  /* WPA2-Personal uses PBKDF2-HMAC-SHA1 with the SSID and 4096 rounds. */
-  br_hmac_key_context hmac_key;
-  br_hmac_context hmac;
-  br_hmac_key_init(&hmac_key, &br_sha1_vtable, key, key_length);
-  uint8_t block[br_sha1_SIZE], round[br_sha1_SIZE];
-  for (unsigned offset = 0, index = 1; offset < PMK_BYTES; index++) {
-    uint8_t counter[4] = {0, 0, 0, index};
-    br_hmac_init(&hmac, &hmac_key, 0);
-    br_hmac_update(&hmac, ap->ssid, ap->ssid_length);
-    br_hmac_update(&hmac, counter, sizeof(counter));
-    br_hmac_out(&hmac, round);
-    memcpy(block, round, sizeof(block));
-    for (unsigned i = 1; i < 4096; i++) {
-      br_hmac_init(&hmac, &hmac_key, 0);
-      br_hmac_update(&hmac, round, sizeof(round));
-      br_hmac_out(&hmac, round);
-      for (unsigned j = 0; j < sizeof(block); j++) block[j] ^= round[j];
-    }
-    unsigned count = PMK_BYTES - offset;
-    if (count > sizeof(block)) count = sizeof(block);
-    memcpy(pmk + offset, block, count);
-    offset += count;
-  }
-  erase(&hmac, sizeof(hmac));
-  erase(&hmac_key, sizeof(hmac_key));
-  erase(block, sizeof(block));
-  erase(round, sizeof(round));
-}
 static int set_psk(const struct access_point *ap, const uint8_t *key,
                    unsigned length) {
   if (station.legacy_pmk) return set_legacy_psk(key, length);
   uint8_t request[4 + 128] = {0};
   if (length) {
     put16(request, PMK_BYTES);
-    derive_pmk(ap, key, length, request + 4);
+    wpa2_derive_pmk(ap->ssid, ap->ssid_length, key, length, request + 4);
   }
   int result = brcm_usb_dcmd(WLC_SET_WSEC_PMK, true, request, sizeof(request));
   erase(request, sizeof(request));
@@ -398,21 +459,6 @@ static int set_psk(const struct access_point *ap, const uint8_t *key,
     if (result >= 0) station.legacy_pmk = true;
   }
   return result;
-}
-
-static int read_psk(const char *path, uint8_t key[PSK_BYTES + 2]) {
-  int length = fs_read(path, key, PSK_BYTES + 2);
-  if (length < 0) return length;
-  if (length && key[length - 1] == '\n') length--;
-  if (length && key[length - 1] == '\r') length--;
-  if (length < 8 || length > PSK_BYTES) return -22;
-  for (int i = 0; i < length; i++) {
-    unsigned c = key[i];
-    if (c < 32 || c > 126 || (length == PSK_BYTES &&
-        !(c >= '0' && c <= '9') && !((c | 32) >= 'a' && (c | 32) <= 'f')))
-      return -22;
-  }
-  return length;
 }
 
 static int configure_authentication(const struct access_point *ap, const uint8_t *key,
@@ -462,6 +508,7 @@ static int disassociate(void) {
   return brcm_usb_dcmd(WLC_DISASSOC, true, request, sizeof(request));
 }
 static void finish_link(const char *message, bool request_disconnect) {
+  if (autojoin.enabled && station.link != IDLE) retry_join(0);
   station.link = IDLE;
   station.link_status = message;
   station.associated = station.authorized = false;
@@ -485,8 +532,11 @@ static int start_join(const struct access_point *ap, const char *key_path) {
   if (!station.ready || station.scanning || station.link != IDLE) return -16;
   if (!ap->ssid_length || ap->security == OTHER_SECURITY) return -95;
   if ((ap->security == WPA2_PSK) != (key_path && *key_path)) return -22;
+  if (key_path && strlen(key_path) >= KEY_PATH_BYTES) return -36;
+  int disk = fs_mounted_disk();
   uint8_t key[PSK_BYTES + 2] = {0};
-  int key_length = key_path ? read_psk(key_path, key) : 0;
+  int key_length = key_path ? wpa2_read_key(key_path, key) : 0;
+  if (!station.ready) key_length = -19;
   int result = key_length;
   if (key_length >= 0)
     result = configure_authentication(ap, key, key_length);
@@ -499,6 +549,10 @@ static int start_join(const struct access_point *ap, const char *key_path) {
     (void)service_link();
     return result;
   }
+  station.peer_directed = station.scan_length != 0;
+  station.key_disk = disk;
+  station.key_path[0] = 0;
+  if (key_path) memcpy(station.key_path, key_path, strlen(key_path) + 1);
   station.link = JOINING;
   station.associated = station.authorized = false;
   station.link_status = NULL;
@@ -527,6 +581,9 @@ void brcm_wifi_event(const uint8_t *frame, unsigned length) {
   if (type == WLC_EVENT_ROAM && status == EVENT_SUCCESS &&
       station.link == CONNECTED && station_address(bssid)) {
     memcpy(station.peer.bssid, bssid, 6);
+    if (autojoin.enabled && station.peer.security == OPEN &&
+        !same_address(bssid, autojoin.saved.bssid))
+      finish_link("unexpected open network roam", true);
     return;
   }
   if (!same_address(bssid, station.peer.bssid) && !zero_address(bssid))
@@ -534,7 +591,7 @@ void brcm_wifi_event(const uint8_t *frame, unsigned length) {
   if (type == WLC_EVENT_LINK && status == EVENT_NO_NETWORKS)
     finish_link("network unavailable", false);
   else if (type == WLC_EVENT_DEAUTH || type == WLC_EVENT_DEAUTH_IND ||
-           type == WLC_EVENT_DISASSOC_IND ||
+           type == WLC_EVENT_DISASSOC || type == WLC_EVENT_DISASSOC_IND ||
            (type == WLC_EVENT_LINK && !(be16(frame + 26) & 1)))
     finish_link("disconnected", false);
   else if (station.link == JOINING && type == WLC_EVENT_SET_SSID) {
@@ -547,11 +604,49 @@ void brcm_wifi_event(const uint8_t *frame, unsigned length) {
       finish_link("WPA2 authentication failed", true);
   }
   if (station.link == JOINING && station.associated &&
-      (station.peer.security == OPEN || station.authorized))
+      (station.peer.security == OPEN || station.authorized)) {
     station.link = CONNECTED;
+    if (autojoin.enabled) set_autojoin(true);
+  }
 }
 
-void brcm_wifi_poll(void) {
+static const struct access_point *select_saved_network(void) {
+  const struct profile *p = &autojoin.saved;
+  const struct access_point *best = NULL;
+  for (unsigned i = 0; i < station.count; i++) {
+    const struct access_point *ap = &station.aps[i];
+    if (ap->security != p->security || !matches_ssid(ap, p->ssid, p->length))
+      continue;
+    /* Only WPA2 can authenticate another AP advertising the saved name. */
+    bool original = same_address(ap->bssid, p->bssid);
+    if (p->security == OPEN && !original) continue;
+    if (!best || ap->rssi > best->rssi || (original && ap->rssi == best->rssi))
+      best = ap;
+  }
+  return best;
+}
+static void service_autojoin(void) {
+  if (!autojoin.enabled || station.link != IDLE || station.scanning ||
+      (autojoin.waiting && !due(clock_ticks(), autojoin.retry_at)) ||
+      !brcm_usb_attached()) return;
+  if (fs_mounted_disk() != autojoin.disk) {
+    retry_join(-19);
+    return;
+  }
+  const struct profile *p = &autojoin.saved;
+  autojoin.waiting = false;
+  if (!autojoin.selecting) {
+    int result = start_scan(p->ssid, p->directed ? p->length : 0);
+    if (result < 0) retry_join(result);
+    else autojoin.selecting = true;
+    return;
+  }
+  autojoin.selecting = false;
+  const struct access_point *ap = station.scan_success ? select_saved_network() : NULL;
+  int result = ap ? start_join(ap, p->security == OPEN ? NULL : p->key_path) : -2;
+  if (result < 0) retry_join(result);
+}
+static void service_station(void) {
   if (!station.ready) return;
   uint32_t now = clock_ticks();
   if (station.scanning && due(now, station.scan_deadline)) {
@@ -563,8 +658,20 @@ void brcm_wifi_poll(void) {
     finish_link("join timed out", true);
   (void)service_link();
 }
+void brcm_wifi_poll(void) {
+  if (busy) return;
+  busy = true;
+  service_station();
+  service_autojoin();
+  busy = false;
+}
 bool brcm_wifi_connected(void) { return station.link == CONNECTED; }
-void brcm_wifi_detached(void) { memset(&station, 0, sizeof(station)); }
+void brcm_wifi_detached(void) {
+  /* A persistent RX endpoint failure can leave the USB slot present. */
+  if (station.ready && autojoin.enabled && brcm_usb_attached()) retry_join(-5);
+  memset(&station, 0, sizeof(station));
+  autojoin.selecting = false;
+}
 
 static void print_mac(const uint8_t *address) {
   static const char hex[] = "0123456789abcdef";
@@ -574,15 +681,15 @@ static void print_mac(const uint8_t *address) {
     console_putc(hex[address[i] & 15]);
   }
 }
-static void print_ssid(const struct access_point *ap) {
+static void print_ssid(const uint8_t *ssid, unsigned length) {
   static const char hex[] = "0123456789abcdef";
-  if (!ap->ssid_length) {
+  if (!length) {
     console_write("<hidden>");
     return;
   }
   console_putc('"');
-  for (unsigned i = 0; i < ap->ssid_length; i++) {
-    uint8_t byte = ap->ssid[i];
+  for (unsigned i = 0; i < length; i++) {
+    uint8_t byte = ssid[i];
     if (byte == '\\' || byte == '"') {
       console_putc('\\');
       console_putc(byte);
@@ -596,6 +703,20 @@ static void print_ssid(const struct access_point *ap) {
   console_putc('"');
 }
 static void print_status(void) {
+  if (autojoin.saved.length) {
+    console_write(autojoin.enabled ? "Autojoin enabled for " : "Autojoin paused for ");
+    print_ssid(autojoin.saved.ssid, autojoin.saved.length);
+    console_write(autojoin.saved.security == WPA2_PSK ? " (WPA2)" : " (open)");
+    if (autojoin.waiting) {
+      console_write("; retry pending");
+      if (autojoin.error < 0) {
+        console_write(" (error ");
+        print_uint((uint32_t)-autojoin.error);
+        console_putc(')');
+      }
+    }
+    console_putc('\n');
+  }
   if (!brcm_usb_attached()) {
     console_write("No supported FullMAC USB Wi-Fi adapter attached.\n");
     return;
@@ -605,7 +726,7 @@ static void print_status(void) {
   if (!station.ready) console_write("radio off");
   else if (station.link != IDLE) {
     console_write(station.link == CONNECTED ? "connected to " : "joining ");
-    print_ssid(&station.peer);
+    print_ssid(station.peer.ssid, station.peer.ssid_length);
     console_write(" at ");
     print_mac(station.peer.bssid);
   } else {
@@ -635,7 +756,7 @@ static void list_networks(void) {
     const struct access_point *ap = &station.aps[i];
     print_uint(i + 1);
     console_write("  ");
-    print_ssid(ap);
+    print_ssid(ap->ssid, ap->ssid_length);
     console_write("  ");
     print_mac(ap->bssid);
     console_write("  channel ");
@@ -676,16 +797,30 @@ static void join_command(const char *argument) {
     console_write("This network is open. Use wifi join <number>.\n");
     return;
   }
-  command_result(start_join(ap, *argument ? argument : NULL),
-                 "Wi-Fi association started. Check wifi status.\n");
+  int result = start_join(ap, *argument ? argument : NULL);
+  if (result >= 0) set_autojoin(false);
+  command_result(result, "Wi-Fi association started. Check wifi status.\n");
 }
-void brcm_wifi_command(const char *operation) {
-  brcm_wifi_poll();
+static void execute_command(const char *operation) {
   while (*operation == ' ') operation++;
   if (!*operation || str_eq(operation, "status")) print_status();
   else if (str_eq(operation, "init"))
     command_result(start_station(), "Wi-Fi radio ready.\n");
-  else if (str_eq(operation, "off")) {
+  else if (str_eq(operation, "save"))
+    command_result(save_profile(), "Wi-Fi profile saved. Autojoin enabled.\n");
+  else if (str_eq(operation, "forget"))
+    command_result(forget_profile(), "Wi-Fi profile removed.\n");
+  else if (str_eq(operation, "reconnect")) {
+    if (!autojoin.saved.length) console_write("No saved Wi-Fi profile.\n");
+    else if (station.link != IDLE || station.scanning)
+      console_write("Wi-Fi busy. Disconnect first or wait for the scan.\n");
+    else {
+      set_autojoin(true);
+      service_autojoin();
+      print_status();
+    }
+  } else if (str_eq(operation, "off")) {
+    set_autojoin(false);
     if (!station.ready) {
       print_status();
       return;
@@ -703,10 +838,17 @@ void brcm_wifi_command(const char *operation) {
       station.scan_id = scan_id;
     }
     command_result(result, "Wi-Fi radio off.\n");
-  } else if (str_eq(operation, "scan"))
-    command_result(start_scan(), "Wi-Fi scan started. Check wifi list.\n");
-  else if (str_eq(operation, "list")) list_networks();
+  } else if (operation[0] == 's' && operation[1] == 'c' &&
+             operation[2] == 'a' && operation[3] == 'n' &&
+             (!operation[4] || operation[4] == ' ')) {
+    const char *ssid = operation + 4;
+    while (*ssid == ' ') ssid++;
+    int result = start_scan((const uint8_t *)ssid, strlen(ssid));
+    if (result >= 0 && station.link == IDLE) set_autojoin(false);
+    command_result(result, "Wi-Fi scan started. Check wifi list.\n");
+  } else if (str_eq(operation, "list")) list_networks();
   else if (str_eq(operation, "disconnect")) {
+    set_autojoin(false);
     if (station.link == IDLE) {
       console_write("Wi-Fi is disconnected.\n");
       return;
@@ -718,6 +860,14 @@ void brcm_wifi_command(const char *operation) {
              (!operation[4] || operation[4] == ' '))
     join_command(operation + 4);
   else
-    console_write("wifi status | wifi init | wifi off | wifi scan | wifi list\n"
-                  "wifi join <number> [key-file] | wifi disconnect\n");
+    console_write("wifi status | wifi init | wifi off | wifi scan [SSID] | wifi list\n"
+                  "wifi join <number> [key-file] | wifi disconnect\n"
+                  "wifi save | wifi reconnect | wifi forget\n");
+}
+void brcm_wifi_command(const char *operation) {
+  if (busy) return;
+  busy = true;
+  service_station();
+  execute_command(operation);
+  busy = false;
 }

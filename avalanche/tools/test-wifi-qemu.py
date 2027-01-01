@@ -3,11 +3,13 @@
 
 import hashlib
 import os
+import select
 import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import traceback
 import threading
 import time
 from pathlib import Path
@@ -16,6 +18,7 @@ from struct import pack, unpack_from
 root = Path(__file__).resolve().parents[2]
 # USB identities, boot ROM replies and firmware capabilities for each run.
 boards = {
+    "rndis": (0x13B1, 0x0026, 4320, 1, 0, False),
     "43236b": (0x0A5C, 0xBD17, 43236, 3, 1, False),
     "43143": (0x0A5C, 0xBD1E, 43143, 0, 1, False),
     "43242a": (0x043E, 0x3101, 43242, 1, 1, True),
@@ -30,7 +33,11 @@ if __name__ == "__main__" and len(sys.argv) == 1:
 # The desktop test imports this fixture for the composite device.
 model = sys.argv[1] if __name__ == "__main__" else "4373"
 vendor_id, product_id, chip, rev, scan_version, protected = boards[model]
-fw = (root / f"avalanche/vendor/brcmfmac/brcmfmac{model}.bin").read_bytes()
+fw = (
+    b""
+    if model == "rndis"
+    else (root / f"avalanche/vendor/brcmfmac/brcmfmac{model}.bin").read_bytes()
+)
 key = b"fixture-password"
 rsn = bytes.fromhex("30140100000fac040100000fac040100000fac020000")
 device_class = (255, 0, 0)
@@ -41,6 +48,18 @@ wlan = bytes(
     (9, 4, 0, 0, 2, 255, 2, 255, 0, 7, 5, 129, 2, 0, 2, 0, 7, 5, 2, 2, 0, 2, 0)
 )
 bt = b""
+mac = bytes.fromhex("021020304050")
+ap = bytes.fromhex("021122334455")
+ssid = b"Avalanche-QEMU"
+
+
+rndis = None
+if model == "rndis":
+    from rndis_fixture import RndisFixture
+
+    rndis = RndisFixture(mac, ap, ssid)
+    device_class = (2, 0, 0)
+    interfaces, endpoints, wlan = rndis.interfaces, rndis.endpoints, rndis.descriptor
 if model == "4373":
     # Synthetic combo exercises two functions on a single USB slot.
     from hci_fixture import HciFixture
@@ -83,6 +102,21 @@ if model == "4373":
             0,
         )
     )
+if hci and "--mediatek" in sys.argv:
+    from hci_fixture import MediaTekFixture
+
+    hci = MediaTekFixture()
+    device_class = (0xE0, 1, 1)
+    vendor_id, product_id = 0x0E8D, 0x0616
+    interfaces = [(0, *device_class)]
+    endpoints = [
+        (ep, t, size, interval, 0)
+        for ep, t, size, interval, owner in endpoints
+        if owner == 1 or t == 0
+    ]
+    bt = bt[:2] + bytes([0]) + bt[3:]
+    wlan = b""
+
 dev = pack(
     "<BBHBBBBHHHBBBB",
     18,
@@ -111,9 +145,6 @@ response = None
 pending = None
 queued = []
 device_enabled = threading.Event()
-mac = bytes.fromhex("021020304050")
-ap = bytes.fromhex("021122334455")
-ssid = b"Avalanche-QEMU"
 
 
 def event(kind, status, data=b"", flags=0):
@@ -123,7 +154,7 @@ def event(kind, status, data=b"", flags=0):
     vendor = pack(
         "!HHB3sH", 0x8001, 10 + len(message) + len(data), 0, b"\x00\x10\x18", 1
     )
-    queued.append(b"\x20\0\0\0" + mac + ap + b"\x88\x6c" + vendor + message + data)
+    queued.append(mac + ap + b"\x88\x6c" + vendor + message + data)
 
 
 def scan(request):
@@ -132,6 +163,8 @@ def scan(request):
     assert len(request) == (80 if version == 2 else 72)
     if version == 2:
         assert unpack_from("<HH", request, 8) == (2, 72)
+    if model == "43242a":
+        assert request[8:44] == pack("<I32s", len(ssid), ssid)
     bss = bytearray(128)
     if protected:
         struct.pack_into("<H2xI", bss, 116, 128, len(rsn))
@@ -151,6 +184,7 @@ def dhcp(request):
     assert mode != -1
     typ = options[mode + 2]
     assert typ in (1, 3)
+    log.append(("dhcp", typ))
     data = bytearray(240)
     data[:4] = bytes((2, 1, 6, 0))
     data[4:8] = request[4:8]
@@ -212,7 +246,7 @@ def dhcp(request):
         )
     )
     struct.pack_into("!H", header, 10, checksum(header))
-    queued.append(b"\x20\0\0\0" + mac + ap + b"\x08\0" + header + udp + data)
+    queued.append(mac + ap + b"\x08\0" + header + udp + data)
 
 
 def checksum(packet):
@@ -225,13 +259,13 @@ def checksum(packet):
 
 def ethernet(packet):
     """Respond to DHCP, resolve one LAN peer, and echo the guest's ICMP payload."""
-    assert packet[:4] == bytes.fromhex("20000000") and packet[10:16] == mac
-    ethertype = packet[16:18]
-    payload = packet[18:]
+    assert packet[6:12] == mac
+    ethertype = packet[12:14]
+    payload = packet[14:]
     peer_ip, guest_ip = socket.inet_aton("192.168.17.9"), socket.inet_aton(
         "192.168.17.7"
     )
-    header = packet[:4] + mac + ap + ethertype
+    header = mac + ap + ethertype
     if ethertype == bytes.fromhex("0806"):
         if payload[6:8] == pack("!H", 1) and payload[24:28] == peer_ip:
             assert payload[8:18] == mac + guest_ip
@@ -243,7 +277,7 @@ def ethernet(packet):
         if payload[9] == 17 and payload[20:24] == pack("!HH", 68, 67):
             dhcp(payload[28:])
         elif payload[9] == 1:
-            assert packet[4:10] == ap and payload[12:20] == guest_ip + peer_ip
+            assert packet[:6] == ap and payload[12:20] == guest_ip + peer_ip
             icmp = payload[20 : unpack_from("!H", payload, 2)[0]]
             assert icmp[0] == 8 and checksum(icmp) == 0
             icmp[:4] = bytes(4)
@@ -293,6 +327,10 @@ def serve(conn):
         descriptors()
         send(1, pack("<4B3H", 2, *device_class, vendor_id, product_id, 256))
         while True:
+            if hci and hci.awaiting_passkey:
+                hci.passkey_complete(send)
+                if not select.select([conn], [], [], 0.05)[0]:
+                    continue
             kind, size, ident = unpack_from("<IIQ", receive(16))
             data = receive(size)
             if hci and hci.handle(kind, ident, data, send):
@@ -353,6 +391,9 @@ def serve(conn):
                             result = bytes(24)
                     else:
                         assert False, req
+                elif rndis and typ == 0x21:
+                    assert req == 0 and index == 0 and response is None
+                    response = rndis.command(data[10:])
                 elif typ == 0x21:
                     assert index == 0
                     cmd, length, flags, _ = unpack_from("<4I", data, 10)
@@ -427,10 +468,13 @@ def serve(conn):
                 else:
                     assert len(data[10:]) == n
                     body = data[10:]
-                    if not running:
+                    if rndis:
+                        ethernet(rndis.unpack(body))
+                    elif not running:
                         download.extend(body)
                     elif n:
-                        ethernet(body)
+                        assert body[:4] == bytes.fromhex("20000000")
+                        ethernet(body[4:])
                     send(101, pack("<BBHIH", ep, 0, n, 0, 0), ident)
             elif kind == 21 and ident in unanswered_control:
                 # Complete cancellation before QEMU reuses the TRB address.
@@ -441,6 +485,10 @@ def serve(conn):
             if pending and queued:
                 dest, endpoint, max_size = pending
                 payload = queued.pop(0)
+                if rndis:
+                    payload = rndis.pack(payload)
+                else:
+                    payload = bytes.fromhex("20000000") + payload
                 assert len(payload) < max_size
                 send(
                     101, pack("<BBHIH", endpoint, 0, len(payload), 0, 0) + payload, dest
@@ -448,8 +496,8 @@ def serve(conn):
                 pending = None
     except (EOFError, BrokenPipeError, ConnectionResetError):
         pass
-    except Exception as error:
-        errors.append(error)
+    except Exception:
+        errors.append(traceback.format_exc())
 
 
 def main():
@@ -536,12 +584,13 @@ def main():
 
                     prompt()
                     device_enabled.set()
+                    expected_model = b"WUSB54GSC" if rndis else model.upper().encode()
                     for _ in range(30):
                         result = rescue(b"wifi status")
-                        if model.upper().encode() in result:
+                        if expected_model in result:
                             break
                         time.sleep(0.1)
-                    assert model.upper().encode() in result, (result, log[-20:])
+                    assert expected_model in result, (result, log[-20:])
                     if hci:
                         hci.check()
                         print(
@@ -556,17 +605,32 @@ def main():
                     assert b"Wi-Fi radio ready." in result, (result, log[-24:])
                     if model == "43236b":
                         print("PASS EP0 stall, timeout recovery and USB re-enumeration")
-                    assert running and download == fw and (262, b"cur_etheraddr") in log
-                    print(
-                        f"PASS {model} xHCI hot-plug, full TRX download and short BCDC responses"
+                    if rndis:
+                        assert rndis.started and rndis.awake
+                        print("PASS WUSB54GSC xHCI class control and radio wake")
+                    else:
+                        assert (
+                            running
+                            and download == fw
+                            and (262, b"cur_etheraddr") in log
+                        )
+                        print(
+                            f"PASS {model} xHCI hot-plug, full TRX download and short BCDC responses"
+                        )
+                    scan_cmd = b"wifi scan" + (
+                        b" " + ssid if model == "43242a" else b""
                     )
-                    assert b"Wi-Fi scan started." in rescue(b"wifi scan")
-                    for _ in range(20):
+                    assert b"Wi-Fi scan started." in rescue(scan_cmd)
+                    for _ in range(70 if rndis else 20):
                         result = rescue(b"wifi list")
                         if ssid in result:
                             break
                         time.sleep(0.1)
                     assert ssid in result, (result, log[-20:])
+                    if rndis:
+                        assert (
+                            b"25  " in result and b"channel 6  -52 dBm  open" in result
+                        )
                     join = b"wifi join 1" + (b" /fixturekey" if protected else b"")
                     result = rescue(join)
                     assert b"Wi-Fi association started." in result, (result, log[-12:])
@@ -576,15 +640,42 @@ def main():
                             break
                         time.sleep(0.2)
                     assert (
-                        b"IPv4 192.168.17.7 " in result
-                        and model.upper().encode() in result
+                        b"IPv4 192.168.17.7 " in result and expected_model in result
                     ), result
                     reply = rescue(b"ping 192.168.17.9")
                     assert b"Reply in " in reply, reply
+                    if model == "43242a":
+                        result = rescue(b"wifi save")
+                        assert b"Wi-Fi profile saved." in result, result
                     assert b"Wi-Fi disconnected." in rescue(b"wifi disconnect")
                     assert b"IPv4 0.0.0.0 " in rescue(b"netdiag")
+                    if model == "43242a":
+                        start = len(log)
+                        result = rescue(b"wifi reconnect")
+                        assert b"Autojoin enabled" in result, result
+                        for _ in range(30):
+                            result = rescue(b"netdiag")
+                            if b"IPv4 192.168.17.7 " in result:
+                                break
+                            time.sleep(0.2)
+                        assert b"IPv4 192.168.17.7 " in result, (result, log[-20:])
+                        for item in (
+                            (263, b"escan"),
+                            (268, b""),
+                            (263, b"join"),
+                            ("dhcp", 1),
+                            ("dhcp", 3),
+                        ):
+                            start = log.index(item, start) + 1
+                        assert b"Reply in " in rescue(b"ping 192.168.17.9")
+                        assert b"Wi-Fi profile removed." in rescue(b"wifi forget")
+                        assert b"Wi-Fi disconnected." in rescue(b"wifi disconnect")
+                        print(
+                            "PASS saved directed WPA2 profile, reconnect and fresh DHCP"
+                        )
+                    protocol = "RNDIS" if rndis else f"escan v{scan_version}"
                     print(
-                        f"PASS escan v{scan_version}, {'WPA2' if protected else 'open'} "
+                        f"PASS {protocol}, {'WPA2' if protected else 'open'} "
                         "association, DHCP, ARP, ICMP echo and disconnect"
                     )
             finally:

@@ -14,7 +14,7 @@ enum hci_event {
 enum { PEER_LIMIT = 24, INQUIRY_LENGTH = 8, COMMAND_TIMEOUT = 200 };
 struct result {
   struct bluetooth_peer peer;
-  uint8_t repetition;
+  uint8_t repetition, hid;
   uint16_t offset;
 };
 struct results {
@@ -70,6 +70,14 @@ static bool address_matches(const struct bluetooth_peer *peer,
                             unsigned type, const uint8_t address[6]) {
   return peer->address_type == type &&
          !__builtin_memcmp(peer->address, address, sizeof(peer->address));
+}
+unsigned bluetooth_discovery_hid(const uint8_t address[6]) {
+  for (unsigned n = 0; n < discovery.classic.count; n++) {
+    const struct result *result = &discovery.classic.entries[n];
+    if (address_matches(&result->peer, 0, address))
+      return result->hid;
+  }
+  return 0;
 }
 bool bluetooth_discovery_page(const uint8_t address[6], uint8_t *repetition,
                               uint16_t *offset) {
@@ -144,6 +152,9 @@ static void le_report(const uint8_t *data, unsigned size) {
     size -= bytes + 10;
   }
 }
+static uint8_t peripheral_class(const uint8_t *cod) {
+  return (cod[1] & 0x1f) == 5 && !(cod[0] & 3) ? cod[0] & 0xc0 : 0;
+}
 static void classic_report(unsigned code, const uint8_t *data, unsigned size) {
   if (!size || !data[0]) return;
   unsigned count = *data++;
@@ -152,6 +163,7 @@ static void classic_report(unsigned code, const uint8_t *data, unsigned size) {
     if (count != 1 || size != 254) return;
     struct result *result = record_peer(&discovery.classic, 0, data, (int8_t)data[13]);
     result->repetition = data[6];
+    result->hid = peripheral_class(data + 8);
     result->offset = data[11] | (data[12] << 8);
     report_name(&result->peer, data + 14, 240);
     return;
@@ -165,6 +177,7 @@ static void classic_report(unsigned code, const uint8_t *data, unsigned size) {
     unsigned offset = stride - (code == HCI_INQUIRY_RSSI ? 3 : 2);
     struct result *result = record_peer(&discovery.classic, 0, data, rssi);
     result->repetition = data[6];
+    result->hid = peripheral_class(data + offset - 3);
     result->offset = data[offset] | (data[offset + 1] << 8);
   }
 }

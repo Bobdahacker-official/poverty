@@ -153,7 +153,7 @@ try:
         click_label('Bluetooth', last=True)
         wait(lambda: shown('No compatible USB Bluetooth controller'), 'no controller before hotplug')
         wireless.device_enabled.set()
-        wait(lambda: shown('Ready'), 'HCI hotplug and RTL8761BU patch')
+        wait(lambda: shown('Ready'), f'HCI hotplug and {wireless.hci.MODEL} patch', timeout=40)
         wireless.hci.check()
         click_label('Scan LE')
         wait(lambda: shown('Leaf', '-46 dBm'), 'LE advertisement and signal strength')
@@ -167,6 +167,24 @@ try:
         wait(lambda: shown('Encrypted connection'), 'controller reports link encryption')
         click_label('Disconnect')
         wait(lambda: shown('Pair', 'Ready') and not wireless.hci.encrypted, 'Bluetooth link closed')
+        click_label(next(item[0] for item in labels() if item[0].startswith('Find Classic')))
+        wait(lambda: shown('02:22:33:44:55:77', 'Pair', 'Ready'), 'Classic HID inquiry')
+        click_label('Pair')
+        wait(lambda: shown('004231', 'Cancel') and not shown('Confirm'), 'keyboard passkey display')
+        assert not state(layout['terminal'])['visible']
+        wireless.hci.entered.set()
+        wait(lambda: shown('Encrypted connection') and wireless.hci.sent_shortcut,
+             'encrypted HID Control, SET_PROTOCOL and Interrupt negotiation')
+        wait(lambda: state(layout['terminal'])['visible'], 'Bluetooth keyboard Ctrl+T opens Terminal')
+        machine.until(b'user> ')
+        control(layout['terminal'], 2)
+        wait(lambda: not state(layout['terminal'])['visible'], 'terminal closed')
+        if not state(layout['network'])['visible']:
+            open_app('ctrl-n', layout['network'])
+        if not shown('Disconnect'):
+            click_label('Bluetooth', last=True)
+        click_label('Disconnect')
+        wait(lambda: shown('Pair', 'Ready') and not wireless.hci.encrypted, 'HID disconnect')
         sys.exit(0)
     pointer_y=height*.55/scale
     move(8,pointer_y);time.sleep(.3)

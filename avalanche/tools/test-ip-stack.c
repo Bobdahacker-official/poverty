@@ -90,6 +90,20 @@ void usb_ethernet_poll(void (*callback)(const uint8_t *, uint32_t)) {
   usb_polls++;
   adapter_poll(callback);
 }
+static bool rndis_link;
+static const uint8_t rndis_mac[6] = {2, 0, 0, 0, 0, 4};
+bool rndis_wlan_connected(void) { return rndis_link; }
+bool rndis_wlan_mac(uint8_t address[6]) {
+  memcpy(address, rndis_mac, 6);
+  return rndis_link;
+}
+bool rndis_wlan_send(const void *buffer, unsigned size) {
+  assert(rndis_link && !memcmp((const uint8_t *)buffer + 6, rndis_mac, 6));
+  return adapter_send(buffer, size);
+}
+void rndis_wlan_poll(void (*callback)(const uint8_t *, uint32_t)) {
+  if (rndis_link && callback) adapter_poll(callback);
+}
 void brcm_wifi_poll(void) {}
 bool brcm_wifi_connected(void) { return wifi_associated; }
 bool brcm_usb_mac(uint8_t address[6]) {
@@ -130,7 +144,20 @@ static void check_wifi_selection(void) {
   expect_dhcp_bound();
   assert(wifi_sends >= 2 && wifi_polls && virtio_sends == sends && virtio_polls == polls);
 
+  unsigned leases = discoveries;
+  rndis_link = true;
+  net_poll();
+  assert(nic == USB_WIFI && discoveries == leases);
   wifi_associated = false;
+  net_poll();
+  assert(nic == USB_RNDIS_WIFI && !ip && dhcp_state == DHCP_SELECTING);
+  expect_dhcp_bound();
+  assert(net_use_usb_ethernet(true) == -16);
+  wifi_associated = true;
+  net_poll();
+  assert(nic == USB_RNDIS_WIFI && ip == offered_ip);
+  wifi_associated = false;
+  rndis_link = false;
   net_poll();
   assert(nic == VIRTIO && !ip && dhcp_state == DHCP_SELECTING);
   expect_dhcp_bound();

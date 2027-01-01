@@ -27,6 +27,12 @@ static uint32_t ticks, chip = 43236;
 static char console[8192];
 static unsigned used;
 static const char *key_file_content = passphrase;
+static uint8_t profile[512];
+static int profile_size = -2, mounted = 0;
+static char probe_ssid[33];
+static unsigned scans, flushes, key_reads;
+static bool reenumerate;
+static const uint8_t *expected_wpa_bssid = wpa_bssid;
 
 static uint16_t get16(const uint8_t *p) {
   return p[0] | (uint16_t)p[1] << 8;
@@ -58,8 +64,48 @@ void print_uint(uint32_t number) {
   console_write(buffer);
 }
 uint32_t clock_ticks(void) { return ticks; }
+uint32_t crc32(const void *p, size_t n) {
+  const uint8_t *b = p;
+  uint32_t c = ~0u;
+  while (n--) {
+    c ^= *b++;
+    for (unsigned j = 0; j < 8; j++)
+      c = (c >> 1) ^ (0xedb88320u & -(c & 1));
+  }
+  return ~c;
+}
+int fs_mounted_disk(void) { return mounted; }
+bool disk_flush(unsigned disk) {
+  assert((int)disk == mounted);
+  flushes++;
+  return true;
+}
+int fs_size(const char *path) {
+  assert(!strcmp(path, "/wifi-profile"));
+  return profile_size;
+}
+int fs_write(const char *path, const void *buffer, uint32_t size) {
+  assert(!strcmp(path, "/wifi-profile") && size <= sizeof(profile));
+  memcpy(profile, buffer, size);
+  profile_size = size;
+  return size;
+}
+int fs_remove(const char *path) {
+  assert(!strcmp(path, "/wifi-profile") && profile_size > 0);
+  profile_size = -2;
+  return 0;
+}
 int fs_read(const char *path, void *buffer, uint32_t capacity) {
+  brcm_wifi_poll(); /* Disk I/O can pump the network poll loop. */
+  if (!strcmp(path, "/wifi-profile")) {
+    if (profile_size < 0) return profile_size;
+    if ((unsigned)profile_size > capacity) return -27;
+    memcpy(buffer, profile, profile_size);
+    return profile_size;
+  }
   if (strcmp(path, "my key")) return -2;
+  key_reads++;
+  if (!key_file_content) return -2;
   unsigned length = strlen(key_file_content);
   if (length > capacity) return -27;
   memcpy(buffer, key_file_content, length);
@@ -73,6 +119,11 @@ const char *brcm_usb_model(void) {
 int brcm_usb_start(void) {
   if (!attached) return -19;
   starts++;
+  if (reenumerate) {
+    reenumerate = false;
+    brcm_wifi_detached();
+    brcm_wifi_poll();
+  }
   return 0;
 }
 int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
@@ -146,7 +197,7 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
     size -= name;
     if (!strcmp(payload, "event_msgs")) {
       assert((size == 16 || (size == 25 && chip != 43236)) &&
-             data[name] == 0x61 && data[name + 1] == 0x10);
+             data[name] == 0x61 && data[name + 1] == 0x18);
       assert(data[name + 2] == 9 && data[name + 5] == 0x40);
       assert(data[name + 8] == 0x20 && data[name + 15] == 0x10);
       if (size == 25) {
@@ -172,6 +223,13 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
         assert(get32(params + 52) == UINT32_MAX && get32(params + 64) == UINT32_MAX);
         assert(!get32(params + 68));
       }
+      const uint8_t *field = params + (get32(params) == 2 ? 12 : 8);
+      unsigned n = get32(field);
+      assert(n <= 32);
+      memcpy(probe_ssid, field + 4, n);
+      probe_ssid[n] = 0;
+      for (unsigned i = n; i < 32; i++) assert(!field[4 + i]);
+      scans++;
       sync_id = get16(params + 6);
       assert(sync_id);
     } else if (!strcmp(payload, "wpaie")) {
@@ -188,7 +246,7 @@ int brcm_usb_dcmd(uint32_t command, bool set, void *payload, unsigned size) {
     else if (!strcmp(payload, "join")) {
       const uint8_t *params = data + name;
       const char *ssid = supplicant ? "Home" : "Cafe";
-      const uint8_t *bssid = supplicant ? wpa_bssid : open_bssid;
+      const uint8_t *bssid = supplicant ? expected_wpa_bssid : open_bssid;
       assert(radio_up && size == 68 && get32(params) == 4);
       assert(!memcmp(params + 4, ssid, 4) && params[36] == 0xff);
       assert(get32(params + 40) == UINT32_MAX && get32(params + 52) == UINT32_MAX);
@@ -291,6 +349,185 @@ static void command(const char *input, const char *expected) {
   brcm_wifi_command(input);
   assert(strstr(console, expected));
   assert(!strstr(console, passphrase) && !strstr(console, hex_psk));
+}
+
+static bool stored(const void *bytes, int n) {
+  for (int i = 0; i + n <= profile_size; i++)
+    if (!memcmp(profile + i, bytes, n)) return true;
+  return false;
+}
+static void retry_after(unsigned delay) {
+  unsigned previous = scans;
+  ticks += delay - 1;
+  brcm_wifi_poll();
+  assert(scans == previous);
+  ticks++;
+  brcm_wifi_poll();
+  assert(scans == previous + 1);
+}
+static void profile_tests(void) {
+  static const uint8_t second[] = {2, 3, 4, 5, 6, 7};
+  reject_v2 = reject_modern_pmk = use_legacy_mask = false;
+  unsigned initial = scans;
+  brcm_wifi_profiles_init();
+  brcm_wifi_poll();
+  assert(scans == initial && !radio_up);
+  command("reconnect", "No saved");
+  command("scan 123456789012345678901234567890123", "error 22");
+  assert(scans == initial && !radio_up);
+  chip = 43236;
+  command("scan My hidden network", "started");
+  assert(!strcmp(probe_ssid, "My hidden network"));
+  scan_result(open_bssid, "My hidden", false, sync_id, -25, false);
+  scan_result(wpa_bssid, "", true, sync_id, -27, false);
+  scan_result(second, "My hidden network", true, sync_id, -60, false);
+  scan_complete(0, sync_id);
+  command("list", "1  \"My hidden network\"");
+  assert(!strstr(console, "2  \""));
+  command("off", "radio off");
+  chip = 0x4373;
+  command("scan Home", "started");
+  assert(!strcmp(probe_ssid, "Home"));
+  scan_result(wpa_bssid, "Home", true, sync_id, -41, false);
+  scan_complete(0, sync_id);
+  command("join 1 my key", "started");
+  link_event(0, 0, 0, wpa_bssid);
+  command("save", "error 107");
+  assert(profile_size < 0);
+  link_event(46, 6, 0, wpa_bssid);
+  command("scan", "started");
+  scan_complete(0, sync_id);
+  mounted = -1;
+  command("save", "error 19");
+  mounted = 0;
+  profile_size = 7;
+  command("save", "error 17");
+  assert(profile_size == 7);
+  profile_size = -2;
+  command("save", "profile saved");
+  assert(flushes == 1 && stored("my key", 6) && stored("Home", 4));
+  assert(!stored(passphrase, strlen(passphrase)) && !stored(hex_psk, strlen(hex_psk)));
+  assert(!stored(expected_pmk, sizeof(expected_pmk)));
+  command("status", "Autojoin enabled");
+  assert(!strstr(console, "my key"));
+
+  /* Simulate boot without the adapter, then firmware re-enumeration. */
+  brcm_wifi_detached();
+  radio_up = attached = false;
+  unsigned before = starts, attempts = joins, reads = key_reads;
+  brcm_wifi_profiles_init();
+  brcm_wifi_poll();
+  assert(starts == before);
+  attached = reenumerate = true;
+  brcm_wifi_poll();
+  assert(starts == before + 1 && !strcmp(probe_ssid, "Home"));
+  ticks = UINT32_MAX - 10;
+  scan_result(wpa_bssid, "Home", false, sync_id, -18, false);
+  scan_complete(0, sync_id);
+  brcm_wifi_poll();
+  assert(joins == attempts && key_reads == reads);
+  retry_after(100);
+  scan_result(wpa_bssid, "Home", true, sync_id, -30, false);
+  scan_complete(3, sync_id);
+  brcm_wifi_poll();
+  assert(joins == attempts && key_reads == reads);
+  retry_after(200);
+  key_file_content = NULL;
+  scan_result(wpa_bssid, "Home", true, sync_id, -30, false);
+  scan_complete(0, sync_id);
+  brcm_wifi_poll();
+  assert(joins == attempts && key_reads == reads + 1);
+  key_file_content = hex_psk;
+  retry_after(400);
+  scan_result(open_bssid, "Home", false, sync_id, -10, false);
+  scan_result(wpa_bssid, "Home", true, sync_id, -50, false);
+  scan_result(second, "Home", true, sync_id, -26, false);
+  expected_wpa_bssid = second;
+  scan_complete(0, sync_id);
+  brcm_wifi_poll();
+  assert(joins == attempts + 1 && key_reads == reads + 2);
+  link_event(0, 0, 0, second);
+  assert(!brcm_wifi_connected());
+  link_event(46, 6, 0, second);
+  assert(brcm_wifi_connected());
+  link_event(12, 0, 0, second);
+  assert(!brcm_wifi_connected());
+  retry_after(100);
+  static const unsigned backoff[] = {200, 400, 800, 1600, 3200, 6000, 6000};
+  for (unsigned i = 0; i < sizeof(backoff) / sizeof(backoff[0]); i++) {
+    scan_complete(0, sync_id);
+    brcm_wifi_poll();
+    retry_after(backoff[i]);
+  }
+  command("disconnect", "disconnected");
+  scan_result(second, "Home", true, sync_id, -30, false);
+  scan_complete(0, sync_id);
+  initial = scans;
+  ticks += 6001;
+  brcm_wifi_poll();
+  assert(scans == initial && joins == attempts + 1);
+  command("reconnect", "scanning");
+  command("off", "radio off");
+  ticks += 6001;
+  brcm_wifi_poll();
+  assert(!radio_up);
+  profile[7] ^= 1;
+  brcm_wifi_profiles_init();
+  brcm_wifi_poll();
+  assert(!radio_up);
+  profile[7] ^= 1;
+  brcm_wifi_profiles_init();
+  mounted = 1;
+  brcm_wifi_poll();
+  assert(!radio_up);
+  command("forget", "error 19");
+  mounted = 0;
+  command("forget", "removed");
+  assert(profile_size < 0 && flushes == 2);
+
+  /* Visible open profiles use wildcard probes and pin the selected BSSID. */
+  command("scan", "started");
+  scan_result(open_bssid, "Cafe", false, sync_id, -41, false);
+  scan_complete(0, sync_id);
+  command("join 1", "started");
+  link_event(0, 0, 0, open_bssid);
+  command("save", "profile saved");
+  assert(!stored("my key", 6));
+  attached = false;
+  brcm_wifi_detached();
+  radio_up = false;
+  attached = true;
+  brcm_wifi_poll();
+  assert(radio_up && !probe_ssid[0]);
+  attempts = joins;
+  scan_result(second, "Cafe", false, sync_id, -30, false);
+  scan_complete(0, sync_id);
+  brcm_wifi_poll();
+  assert(joins == attempts);
+  retry_after(100);
+  scan_result(open_bssid, "Cafe", false, sync_id, -50, false);
+  scan_complete(0, sync_id);
+  brcm_wifi_poll();
+  link_event(0, 0, 0, open_bssid);
+  assert(joins == attempts + 1 && brcm_wifi_connected());
+  link_event(11, 0, 0, open_bssid);
+  assert(!brcm_wifi_connected());
+  retry_after(100);
+  scan_result(open_bssid, "Cafe", false, sync_id, -50, false);
+  scan_complete(0, sync_id);
+  brcm_wifi_poll();
+  link_event(0, 0, 0, open_bssid);
+  assert(brcm_wifi_connected());
+  link_event(19, 0, 0, second);
+  assert(!brcm_wifi_connected());
+  brcm_wifi_detached();
+  radio_up = attached = false;
+  command("disconnect", "disconnected");
+  attached = true;
+  ticks += 6001;
+  brcm_wifi_poll();
+  assert(!radio_up);
+  command("forget", "removed");
 }
 
 int main(void) {
@@ -413,6 +650,7 @@ int main(void) {
   assert(v2_scans == 3);
   command("off", "radio off");
 
-  puts("PASS Broadcom station: scan v1/v2, open/WPA2, legacy/raw PMK, deadlines, recovery");
+  profile_tests();
+  puts("PASS Broadcom station: directed scan v1/v2, open/WPA2, legacy/raw PMK, profiles, hotplug and retry");
   return 0;
 }

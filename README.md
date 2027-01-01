@@ -111,7 +111,23 @@ selects firmware using the chip and revision reported by the boot ROM.
 
 A device that already has firmware running can appear as `0a5c:0bdc` or
 `04b4:0bdc`. The driver checks its chip and revision before using it.
-Run these commands in the Magenta terminal or Avalanche console.
+
+The second driver handles 2.4 GHz [BCM4320 RNDIS WLAN adapters](https://wireless.docs.kernel.org/en/latest/en/users/drivers/rndis_wlan.html).
+It checks that the device reports a wireless medium before powering up the radio.
+
+| Adapter | USB vendor and product IDs |
+| --- | --- |
+| Buffalo WLI-U2-KG125S, WLI-USB-G54 | `0411:00bc`, `0411:004b` |
+| USRobotics USR5421, USR5420 | `0baf:011b`, `0baf:0111` |
+| Belkin F5D7051 | `050d:011b`, `1799:011b` |
+| Linksys WUSB54GS v1, v2, WUSB54GSC v1 | `13b1:000e`, `13b1:0014`, `13b1:0026` |
+| ASUS WL169gE | `0b05:1717` |
+| Eminent EM4045 | `0a5c:d11b` |
+| BT Voyager 1055 | `1690:0715` |
+
+Run these commands in the Magenta terminal or Avalanche console. With
+both driver families attached, use `wifi rndis scan`, `wifi rndis list`
+and `wifi rndis join 1` to select the BCM4320 adapter explicitly.
 
 ```text
 wifi scan
@@ -121,22 +137,31 @@ wifi status
 wifi disconnect
 ```
 
-Use the row number from `wifi list`. For WPA2-Personal with CCMP, pass the path
-to a file holding the passphrase or a 64-digit hexadecimal PSK. For example,
-run `wifi join 1 /wifi-key.txt`. The command reads the key for this join and
-leaves the file in place. The driver waits for both association and
-successful firmware authentication before enabling a WPA2 link.
-Avalanche starts DHCP after the Wi-Fi link comes up and returns to the
-previous Ethernet adapter when the link closes. Run `netdiag` to check the
-active adapter and lease. [Driver and firmware sources](avalanche/vendor/brcmfmac/UPSTREAM.md).
+Use the row number from `wifi list`. For an open network, run `wifi join 1`.
+For WPA2-Personal with CCMP, use `wifi join 1 /wifi-key.txt`. The file holds
+the passphrase or a 64-digit hexadecimal PSK. Keep the file private. FullMAC
+firmware handles authentication on the first group of adapters. The BCM4320
+driver runs the four-way handshake in the kernel and programs the radio's
+pairwise and group keys. WPA2 requires CCMP-capable firmware. The host
+handshake also needs a secure random source such as RDRAND.
 
-`make test-wifi`, `make test-bluetooth` and `make test-xhci` exercise the
-driver protocols, firmware selection and DMA layout. `make test-wifi-qemu`
-boots the kernel with five simulated USB adapters, including a composite
-device. It checks firmware transfers, control pipe recovery, re-enumeration,
-open and WPA2 association, DHCP, ARP and ICMP echo. `make test-bluetooth-qemu`
-uses the desktop to scan LE advertisements, find a Classic peer, confirm
-the pairing number and disconnect. Both QEMU tests use USB redirection.
+On Broadcom and Cypress FullMAC adapters, use `wifi scan My Network` to look
+for a specific SSID, including a hidden one. After connecting, `wifi save`
+records one autojoin profile on the mounted writable disk. The profile stores
+the key file's path, so keep the file in place. An open network is pinned
+to the original access point. A protected profile requires the same SSID and
+security and can select a stronger access point.
+
+Autojoin runs at startup, after hot-plug and after link loss. It backs off from
+one second to one minute between attempts. A manual scan while disconnected,
+`wifi disconnect` or `wifi off` pauses it until `wifi reconnect` or the next
+boot. `wifi forget` removes the saved profile and leaves the key file alone.
+
+Avalanche starts DHCP when the link is ready. If both radios associate, the
+current adapter keeps its lease until the link drops. Avalanche then switches
+to the other associated radio or restores the previous Ethernet adapter and
+starts a fresh lease. Run `netdiag` to check the active adapter and address.
+[FullMAC driver and firmware sources](avalanche/vendor/brcmfmac/UPSTREAM.md).
 
 `wifi rtl status`, `wifi rtl init`, and `wifi rtl off` manage the separate
 RTL8811CU/RTL8821CU hardware bootstrap. That driver provides USB enumeration,
@@ -157,7 +182,36 @@ when their HCI and ROM versions match.
 | RTL8851 and RTL8852 | RTL8851BU, RTL8852AU, RTL8852BU, RTL8852CU, RTL8852BTU |
 | RTL8922 | RTL8922AU |
 
-**Network → Bluetooth → Find Classic devices** discovers nearby Bluetooth Classic devices with a compatible USB HCI controller. Put the peer in pairing mode, choose **Pair** in its result row, and respond to the confirmation prompt. Manual Classic address entry remains available. The LE scan lists nearby advertisements separately. Pairing keys are retained for the current boot. **Music → Bluetooth Audio** streams pre-encoded, constant-format SBC files to a paired A2DP sink.
+The [MediaTek USB Bluetooth driver](avalanche/vendor/mtk_bt/NOTICE) selects
+patches for MT7902, MT7920/MT7921 (MT7961 variants), MT7922 and MT7925 by
+reading the chip ID, ROM version and firmware variant. This covers the USB
+Bluetooth function on laptop and desktop combo cards. The Wi-Fi tables above
+list the separate WLAN hardware.
+
+Put a keyboard, mouse or audio device in pairing mode. Open **Network →
+Bluetooth → Find Classic devices**, then choose **Pair** beside its address.
+For a keyboard, type the displayed six digits on the Bluetooth keyboard and
+press Enter. For numeric comparison, confirm matching numbers. Discovery
+identifies Classic HID keyboards and mice that support Boot Protocol.
+Input starts after link encryption and negotiation of the control and interrupt
+channels. Manual Classic address entry remains available for other devices.
+
+One Classic peer can be connected at a time. Pairing keys last for the current
+boot. **Scan LE** lists BLE advertisements. **Music → Bluetooth Audio**
+streams pre-encoded, constant-format SBC files to a paired A2DP sink.
+
+**Wireless tests**
+
+- `make test-wifi test-bluetooth test-xhci test-network-core` covers firmware
+  selection, WPA2 key exchange and rekeying, profile recovery, HID input,
+  A2DP, DMA boundaries, DHCP and adapter handoff.
+- `make test-wifi-qemu` boots six USB-redirection fixtures through xHCI. They
+  exercise radio setup, scan results, association, saved-profile reconnect,
+  DHCP, ARP, ICMP echo and disconnect.
+- `make test-bluetooth-qemu` exercises the Magenta desktop with RTL8761BU and
+  MT7922 fixtures. Each checks the firmware transfer, LE and Classic discovery,
+  numeric comparison, passkey entry, encrypted HID input and disconnect.
+  The keyboard opens Terminal by sending Ctrl+T over Bluetooth ACL packets.
 
 Connections start with DHCP or a saved static profile. DHCP runs in the background and handles lease renewal, rebinding, expiry, and negative acknowledgements. Addresses and DNS servers come from the selected profile or DHCP server. `netdiag` shows the adapter, PCI IDs, link state, lease details, and live TCP connections.
 

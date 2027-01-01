@@ -79,6 +79,8 @@ bool bluetooth_usb_parse(const uint8_t *descriptor, unsigned size,
     at += d[0];
   }
   if (!best_score) return false;
+  best.vendor = vendor;
+  best.product = product;
   *config = best;
   return true;
 }

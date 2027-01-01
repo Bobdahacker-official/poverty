@@ -52,19 +52,26 @@ test-wifi:
 	$(MAKE) -C avalanche build/brcm_firmware.o build/bearssl.a
 	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-usb.c avalanche/src/brcm_usb.c avalanche/build/brcm_firmware.o -o avalanche/build/test-brcm-usb
 	avalanche/build/test-brcm-usb
-	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-wifi.c avalanche/src/brcm_wifi.c avalanche/build/bearssl.a -no-pie -o avalanche/build/test-brcm-wifi
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-wifi.c avalanche/src/brcm_wifi.c avalanche/src/wpa2.c avalanche/build/bearssl.a -ffunction-sections -Wl,--gc-sections -no-pie -o avalanche/build/test-brcm-wifi
 	avalanche/build/test-brcm-wifi
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-rndis-wlan.c avalanche/src/rndis_wlan.c avalanche/src/wpa2.c avalanche/build/bearssl.a -no-pie -o avalanche/build/test-rndis-wlan
+	avalanche/build/test-rndis-wlan
 test-wifi-qemu:
 	$(MAKE) -C avalanche iso
 	QEMU=$(QEMU) python3 avalanche/tools/test-wifi-qemu.py
 test-bluetooth-qemu:
 	$(MAKE) -C avalanche magenta
 	QEMU=$(QEMU) python3 avalanche/tools/test-gui.py --bluetooth
+	QEMU=$(QEMU) python3 avalanche/tools/test-gui.py --bluetooth --mediatek
 test-bluetooth:
 	mkdir -p avalanche/build
 	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-discovery.c avalanche/src/bluetooth_discovery.c -o avalanche/build/test-bluetooth-discovery
 	avalanche/build/test-bluetooth-discovery
-	$(MAKE) -C avalanche build/rtl_bluetooth_firmware.o
+	$(MAKE) -C avalanche build/rtl_bluetooth_firmware.o build/mtk_bluetooth_firmware.o
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-hid.c avalanche/src/bluetooth_hid.c avalanche/src/bluetooth_l2cap.c avalanche/src/bluetooth_audio.c -o avalanche/build/test-bluetooth-hid
+	avalanche/build/test-bluetooth-hid
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-mtk-bluetooth.c avalanche/build/mtk_bluetooth_firmware.o -o avalanche/build/test-mtk-bluetooth
+	avalanche/build/test-mtk-bluetooth
 	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-usb.c avalanche/src/bluetooth_usb.c avalanche/build/rtl_bluetooth_firmware.o -o avalanche/build/test-bluetooth-usb
 	avalanche/build/test-bluetooth-usb
 test-calculator:

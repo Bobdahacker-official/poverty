@@ -8,9 +8,13 @@
 #include "rtw8821cu.h"
 #include "brcm_usb.h"
 #include "brcm_wifi.h"
+#include "rndis_wlan.h"
 /* Poll-driven Ethernet. DMA memory is identity mapped and supervisor-only. */
 enum network_adapter { NONE, RTL8139, E1000, VIRTIO, PCNET, RTL8169, RGE,
-                       USB_ECM, USB_WIFI };
+                       USB_ECM, USB_WIFI, USB_RNDIS_WIFI };
+static bool is_wifi(enum network_adapter adapter) {
+  return adapter == USB_WIFI || adapter == USB_RNDIS_WIFI;
+}
 static enum network_adapter nic, wired_nic, before_wifi;
 static uint8_t wired_mac[6], before_wifi_mac[6];
 static uint16_t rtl_port;
@@ -84,8 +88,10 @@ static bool same_mac(const uint8_t *a, const uint8_t *b) {
 static bool ethernet_send_raw(const void *frame, uint32_t n) {
   if (!link_ready || n > 1514 || n < 14)
     return false;
-  if (nic == USB_ECM || nic == USB_WIFI) {
-    bool ok = nic == USB_WIFI ? brcm_usb_send(frame, n) : usb_ethernet_send(frame, n);
+  if (nic == USB_ECM || is_wifi(nic)) {
+    bool ok = nic == USB_WIFI ? brcm_usb_send(frame, n)
+            : nic == USB_RNDIS_WIFI ? rndis_wlan_send(frame, n)
+            : usb_ethernet_send(frame, n);
     if (ok) tx_count++;
     else drop_count++;
     return ok;
@@ -478,12 +484,15 @@ static void select_nic(enum network_adapter next, const uint8_t address[6]) {
   link_ready = nic != NONE;
   if (link_ready) net_dhcp_begin();
 }
-static void select_wifi(const uint8_t *wifi, const uint8_t *usb) {
-  if (wifi && nic != USB_WIFI) {
-    before_wifi = nic;
-    memcpy(before_wifi_mac, mac, sizeof(mac));
-    select_nic(USB_WIFI, wifi);
-  } else if (!wifi && nic == USB_WIFI) {
+static void select_wifi(enum network_adapter next, const uint8_t *wifi, const uint8_t *usb) {
+  if (next != NONE) {
+    if (nic == next && same_mac(mac, wifi)) return;
+    if (!is_wifi(nic)) {
+      before_wifi = nic;
+      memcpy(before_wifi_mac, mac, sizeof(mac));
+    }
+    select_nic(next, wifi);
+  } else if (is_wifi(nic)) {
     if (before_wifi == USB_ECM && !usb)
       select_nic(wired_nic, wired_mac);
     else
@@ -494,15 +503,21 @@ void net_poll(void) {
   devices_poll();
   brcm_usb_poll(nic == USB_WIFI ? receive : NULL);
   brcm_wifi_poll();
-  uint8_t usb_mac[6], wifi_mac[6];
+  rndis_wlan_poll(nic == USB_RNDIS_WIFI ? receive : NULL);
+  uint8_t usb_mac[6], wifi_mac[6], rndis_mac[6];
   bool usb_present = usb_ethernet_mac(usb_mac);
-  bool wifi_present = brcm_wifi_connected() && brcm_usb_mac(wifi_mac);
-  select_wifi(wifi_present ? wifi_mac : NULL, usb_present ? usb_mac : NULL);
+  bool wifi = brcm_wifi_connected() && brcm_usb_mac(wifi_mac);
+  bool rndis = rndis_wlan_connected() && rndis_wlan_mac(rndis_mac);
+  /* A second association must not disrupt an existing DHCP lease. */
+  enum network_adapter next = rndis && (!wifi || nic == USB_RNDIS_WIFI)
+                                  ? USB_RNDIS_WIFI : wifi ? USB_WIFI : NONE;
+  select_wifi(next, next == USB_RNDIS_WIFI ? rndis_mac : wifi_mac,
+              usb_present ? usb_mac : NULL);
   if ((nic == USB_ECM && !usb_present) || (nic == NONE && usb_present))
     net_use_usb_ethernet(usb_present);
   if (!link_ready)
     return;
-  if (nic == USB_WIFI) { net_service_poll(); tcp_poll(); return; }
+  if (is_wifi(nic)) { net_service_poll(); tcp_poll(); return; }
   if (nic == USB_ECM) {
     usb_ethernet_poll(receive);
     net_service_poll();
@@ -639,7 +654,7 @@ void net_config(uint32_t address, uint32_t netmask, uint32_t router, uint32_t dn
 }
 bool net_usb_ethernet_selected(void) { return nic == USB_ECM; }
 int net_use_usb_ethernet(bool enable) {
-  if (nic == USB_WIFI) return -16;
+  if (is_wifi(nic)) return -16;
   if (enable == (nic == USB_ECM)) return 0;
   uint8_t address[6];
   if (enable && !usb_ethernet_mac(address)) return -19;
@@ -662,6 +677,7 @@ void net_info(void) {
                 : nic == RGE ? "Realtek RTL8125/8126/8127"
                 : nic == RTL8169 ? "Realtek RTL8169/8168"
                 : nic == USB_WIFI ? brcm_usb_model()
+                : nic == USB_RNDIS_WIFI ? rndis_wlan_model()
                 : nic == USB_ECM ? "USB CDC Ethernet"
                                  : "none supported");
   console_write(" MAC ");
@@ -698,6 +714,7 @@ void net_snapshot(struct network_info *out) {
                 : nic == RGE ? "Realtek RTL8125/8126/8127"
                 : nic == RTL8169 ? "Realtek RTL8169/8168"
                 : nic == USB_WIFI ? brcm_usb_model()
+                : nic == USB_RNDIS_WIFI ? rndis_wlan_model()
                 : nic == USB_ECM ? "USB CDC Ethernet"
                                       : "No Ethernet adapter";
   memcpy(out->adapter, name, strlen(name) + 1);
@@ -859,8 +876,8 @@ int net_dhcp(void) {
 }
 void net_diagnostics(void) {
   net_info();
-  console_write(nic == USB_WIFI ? "Wi-Fi link: " : "Ethernet link: ");
-  if(nic==USB_WIFI)console_write("associated\n");
+  console_write(is_wifi(nic) ? "Wi-Fi link: " : "Ethernet link: ");
+  if (is_wifi(nic)) console_write("associated\n");
   else if(nic==RGE)console_write(rge_link()?"up\n":"down\n");
   else if(nic==RTL8169)console_write(rtl8169_link()?"up\n":"down\n");
   else if(nic==E1000)console_write(rd(8)&2?"up\n":"down\n");

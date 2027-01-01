@@ -9,7 +9,7 @@ static void check_page_boundary(const void *memory, size_t length) {
 static void check_dma_layout(void) {
   check_page_boundary(command_trbs, sizeof(command_trbs));
   check_page_boundary(events, sizeof(events));
-  check_page_boundary(control_dma, sizeof(control_dma));
+  assert((page_physical(control_dma) & 65535) + sizeof(control_dma) <= 65536);
   for (unsigned slot = 0; slot < SLOTS; slot++) {
     check_page_boundary(devices[slot].input, sizeof(devices[slot].input));
     check_page_boundary(devices[slot].output, sizeof(devices[slot].output));

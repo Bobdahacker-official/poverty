@@ -20,6 +20,7 @@ struct rtw8821cu_hw {
 bool rtw8821cu_hw_start(unsigned, const struct rtw8821cu_usb_config *,
                         struct rtw8821cu_hw *);
 bool rtw8821cu_hw_stop(struct rtw8821cu_hw *);
+bool rtw8821cu_attached(void);
 void rtw8821cu_command(const char *);
 bool rtw8821cu_usb_match(unsigned vendor, unsigned product);
 bool rtw8821cu_usb_parse(const uint8_t *, unsigned, struct rtw8821cu_usb_config *);

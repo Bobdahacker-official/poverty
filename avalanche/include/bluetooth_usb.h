@@ -3,6 +3,7 @@
 #include "system.h"
 
 struct bluetooth_usb_config {
+  uint16_t vendor, product;
   uint8_t configuration, interface, request_type;
   uint8_t interrupt, input, output, interval;
   uint16_t interrupt_packet, interrupt_transfer, input_packet, output_packet;

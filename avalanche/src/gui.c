@@ -2756,17 +2756,24 @@ static void bluetooth_pair_view(bool scan_idle) {
     }
     return;
   }
-  if (state == BT_PAIR_CONFIRM) {
+  if (state == BT_PAIR_CONFIRM || state == BT_PAIR_PASSKEY) {
     char digits[7] = "000000";
     for (unsigned i = 0; i < 6; i++) {
       digits[5 - i] = '0' + value % 10;
       value /= 10;
     }
     nk_layout_row_dynamic(&ui, 54, 1);
-    nk_label_wrap(&ui, "Confirm only if this code matches, or if you initiated "
-                       "pairing on a device with no display.");
+    nk_label_wrap(&ui, state == BT_PAIR_PASSKEY
+        ? "Type this code on the Bluetooth keyboard, then press Enter."
+        : "Confirm only if this code matches, or if you initiated "
+          "pairing on a device with no display.");
     nk_layout_row_dynamic(&ui, 30, 1);
     nk_label(&ui, digits, NK_TEXT_CENTERED);
+    if (state == BT_PAIR_PASSKEY) {
+      nk_layout_row_dynamic(&ui, 34, 1);
+      if (nk_button_label(&ui, "Cancel")) usb_bluetooth_disconnect();
+      return;
+    }
     nk_layout_row_dynamic(&ui, 34, 2);
     if (accent_button("Confirm")) usb_bluetooth_confirm(true);
     if (nk_button_label(&ui, "Reject")) usb_bluetooth_confirm(false);
