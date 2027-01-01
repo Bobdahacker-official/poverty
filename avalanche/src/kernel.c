@@ -5,7 +5,11 @@
 #include "nvme_health.h"
 #include "package.h"
 #include "rtw8821cu.h"
+#include "brcm_usb.h"
+#include "brcm_wifi.h"
+#include "rndis_wlan.h"
 #include "system.h"
+#include "usb.h"
 #define PAGES PHYSICAL_PAGES
 #define PAGE 4096u
 static inline void outb(uint16_t p, uint8_t v) {
@@ -481,6 +485,7 @@ void console_size(uint16_t *r, uint16_t *c) {
 }
 char console_input(void) {
   for (;;) {
+    xhci_service_ports();
     net_poll();
     user_poll();
     char c = user_tty_getchar();
@@ -560,7 +565,32 @@ static void command(char *line) {
   if (!*cmd)
     return;
   if(eq(cmd,"netdiag")) {net_diagnostics();return;}
-  if(eq(cmd,"wifi")) {rtw8821cu_command(rest);return;}
+  if (eq(cmd, "wifi")) {
+    net_poll();
+    const char *operation = rest;
+    while (*operation == ' ') operation++;
+    if (operation[0] == 'r' && operation[1] == 't' && operation[2] == 'l' &&
+        (!operation[3] || operation[3] == ' ')) {
+      rtw8821cu_command(operation + 3);
+      return;
+    }
+    if (eq(operation, "rndis") ||
+        (strlen(operation) >= 6 && !__builtin_memcmp(operation, "rndis ", 6))) {
+      operation += 5;
+      while (*operation == ' ') operation++;
+      rndis_wlan_command(operation);
+    } else if (!brcm_usb_attached() && rndis_wlan_attached() &&
+               !eq(operation, "reconnect") && !eq(operation, "forget") &&
+               !eq(operation, "save"))
+      rndis_wlan_command(operation);
+    else if (!brcm_usb_attached() && rtw8821cu_attached() &&
+             (!*operation || eq(operation, "status") ||
+              eq(operation, "init") || eq(operation, "off")))
+      rtw8821cu_command(operation);
+    else
+      brcm_wifi_command(operation);
+    return;
+  }
   if(eq(cmd,"netprofile")) {net_service_command(rest);return;}
   if(eq(cmd,"route")) {route_command(rest);return;}
   if(eq(cmd,"sandbox")) {sandbox_command(rest);return;}
@@ -698,7 +728,9 @@ static void command(char *line) {
     console_write(
         "help version clear echo mem ticks date beep mouse devices display ps\n"
         "audio play PATH.wav stopaudio diskcrc DISK SECTOR firewall nvmehealth [DISK] sandbox\n"
-        "wifi status | wifi init | wifi off\n"
+        "wifi status | wifi scan [SSID] | wifi list | wifi join <number> [key-file]\n"
+        "wifi save | wifi reconnect | wifi forget | wifi rndis <command>\n"
+        "wifi disconnect | wifi off | wifi rtl [status|init|off]\n"
         "ls cat NAME write NAME TEXT rm NAME fs mount DISK\n"
         "ext4ls DISK /PATH  ext4cat DISK /PATH\n"
         "ext4read DISK /PATH OFFSET COUNT  - up to 4096 bytes\n"
@@ -1107,6 +1139,7 @@ void kernel_main(uint32_t magic, uint32_t mbi) {
   firewall_init();
   net_service_init();
   route_init();
+  brcm_wifi_profiles_init();
   char recovery_command[] = "recover";
   package_command(recovery_command);
   console_write("AVALANCHE KERNEL 0.4.0\n");

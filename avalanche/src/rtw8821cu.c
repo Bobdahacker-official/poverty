@@ -107,6 +107,11 @@ void rtw8821cu_usb_detach(unsigned slot) {
   for (unsigned i = 0; i < sizeof(adapter) / sizeof(adapter[0]); i++)
     if (adapter[i].slot == slot) memset(&adapter[i], 0, sizeof(adapter[i]));
 }
+bool rtw8821cu_attached(void) {
+  for (unsigned i = 0; i < sizeof(adapter) / sizeof(adapter[0]); i++)
+    if (adapter[i].slot) return true;
+  return false;
+}
 void rtw8821cu_usb_info(void) {
   for (unsigned i = 0; i < sizeof(adapter) / sizeof(adapter[0]); i++) {
     if (!adapter[i].slot) continue;

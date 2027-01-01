@@ -1292,8 +1292,9 @@ static void shell_submit(void) {
     return;
   }
   if (str_eq(terminal_line,"netdiag") || str_eq(terminal_line,"netprofile") ||
-      str_eq(terminal_line,"route") ||
+      str_eq(terminal_line,"route") || str_eq(terminal_line,"wifi") ||
       (strlen(terminal_line)>=11 && !__builtin_memcmp(terminal_line,"netprofile ",11)) ||
+      (strlen(terminal_line)>=5 && !__builtin_memcmp(terminal_line,"wifi ",5)) ||
       (strlen(terminal_line)>=6 && !__builtin_memcmp(terminal_line,"route ",6))) {
     static char output[8192];capture(terminal_line,output,sizeof(output));
     terminal_append(output);terminal_line[0]=0;terminal_focus=1;return;
@@ -2729,7 +2730,7 @@ static bool bluetooth_parse_address(const char *text, uint8_t address[6]) {
   }
   return true;
 }
-static void bluetooth_pair_view(unsigned controller) {
+static void bluetooth_pair_view(bool scan_idle) {
   static char address[18];
   uint32_t value;
   unsigned error;
@@ -2737,12 +2738,12 @@ static void bluetooth_pair_view(unsigned controller) {
   heading("Classic Bluetooth pairing");
   if (state == BT_PAIR_IDLE || state == BT_PAIR_FAILED) {
     nk_layout_row_dynamic(&ui, 30, 1);
-    caption("Put the device in pairing mode and enter its Classic address.");
+    caption("Enter a Classic address to pair manually.");
     nk_layout_row_dynamic(&ui, 34, 2);
     nk_edit_string_zero_terminated(&ui, NK_EDIT_FIELD, address,
                                    sizeof(address), nk_filter_default);
-    if (quiet_button("Pair", "Connect to this Bluetooth Classic device",
-                     controller == 1 || controller == 5)) {
+    if (quiet_button("Pair by address", "Connect to this Bluetooth Classic device",
+                     scan_idle)) {
       uint8_t peer[6];
       if (!bluetooth_parse_address(address, peer))
         notify("Enter six hexadecimal pairs separated by colons");
@@ -2755,17 +2756,24 @@ static void bluetooth_pair_view(unsigned controller) {
     }
     return;
   }
-  if (state == BT_PAIR_CONFIRM) {
+  if (state == BT_PAIR_CONFIRM || state == BT_PAIR_PASSKEY) {
     char digits[7] = "000000";
     for (unsigned i = 0; i < 6; i++) {
       digits[5 - i] = '0' + value % 10;
       value /= 10;
     }
     nk_layout_row_dynamic(&ui, 54, 1);
-    nk_label_wrap(&ui, "Confirm only if this code matches, or if you initiated "
-                       "pairing on a device with no display.");
+    nk_label_wrap(&ui, state == BT_PAIR_PASSKEY
+        ? "Type this code on the Bluetooth keyboard, then press Enter."
+        : "Confirm only if this code matches, or if you initiated "
+          "pairing on a device with no display.");
     nk_layout_row_dynamic(&ui, 30, 1);
     nk_label(&ui, digits, NK_TEXT_CENTERED);
+    if (state == BT_PAIR_PASSKEY) {
+      nk_layout_row_dynamic(&ui, 34, 1);
+      if (nk_button_label(&ui, "Cancel")) usb_bluetooth_disconnect();
+      return;
+    }
     nk_layout_row_dynamic(&ui, 34, 2);
     if (accent_button("Confirm")) usb_bluetooth_confirm(true);
     if (nk_button_label(&ui, "Reject")) usb_bluetooth_confirm(false);
@@ -2779,24 +2787,12 @@ static void bluetooth_pair_view(unsigned controller) {
                    "Close this Bluetooth connection", state != BT_PAIR_DISCONNECTING))
     usb_bluetooth_disconnect();
 }
-static void bluetooth_view(void) {
-  heading("Bluetooth");
-  static const char *states[] = {
-      "No compatible USB Bluetooth controller", "Ready", "Starting scan",
-      "Scanning for advertisements", "Stopping scan", "Controller did not accept scanning"};
-  unsigned state = usb_bluetooth_state();
-  bluetooth_pair_view(state);
-  heading("Nearby LE advertisements");
-  nk_layout_row_dynamic(&ui, 28, 1);
-  caption(states[state < sizeof(states) / sizeof(states[0]) ? state : 0]);
-  nk_layout_row_dynamic(&ui, 34, 2);
-  if (quiet_button("Scan", "Listen for nearby Bluetooth LE advertisements",
-                   state == 1 || state == 5))
-    usb_bluetooth_scan(true);
-  if (quiet_button("Stop scan", "Stop Bluetooth discovery", state == 2 || state == 3))
-    usb_bluetooth_scan(false);
+static void bluetooth_peer_list(enum bluetooth_scan_mode mode, bool can_pair) {
+  bool classic = mode == BT_SCAN_CLASSIC;
   struct bluetooth_peer peers[24];
-  unsigned count = usb_bluetooth_peers(peers, 24);
+  unsigned count = usb_bluetooth_peers(mode, peers, 24);
+  if (!count) return;
+  heading(classic ? "Classic devices" : "LE advertisements");
   for (unsigned i = 0; i < count; i++) {
     const struct bluetooth_peer *peer = &peers[i];
     char address[18], value[32], signal[48] = "";
@@ -2807,7 +2803,7 @@ static void bluetooth_view(void) {
       address[n * 3 + 1] = hex[octet & 15];
       address[n * 3 + 2] = n == 5 ? 0 : ':';
     }
-    nk_layout_row_dynamic(&ui, 26, 3);
+    nk_layout_row_dynamic(&ui, classic ? 44 : 28, classic ? 4 : 3);
     nk_label(&ui, peer->name[0] ? peer->name : "Unnamed device", NK_TEXT_LEFT);
     nk_label(&ui, address, NK_TEXT_LEFT);
     if (peer->rssi == 127)
@@ -2819,7 +2815,42 @@ static void bluetooth_view(void) {
       append(signal, " dBm", sizeof(signal));
       caption(signal);
     }
+    if (classic && quiet_button("Pair", "Pair with this discovered device", can_pair) &&
+        usb_bluetooth_pair(peer->address) < 0)
+      notify("Could not start Bluetooth pairing");
   }
+}
+static void bluetooth_view(void) {
+  static bool le_first;
+  static const char *states[] = {
+      "No compatible USB Bluetooth controller", "Ready", "Starting discovery",
+      "Discovering nearby devices", "Stopping discovery", "Bluetooth discovery failed"};
+  enum bluetooth_scan_state state = usb_bluetooth_state();
+  unsigned pairing = usb_bluetooth_pair_state(NULL, NULL);
+  bool scan_idle = state == BT_IDLE || state == BT_FAILED;
+  /* Keep comparison codes and confirmation actions together on compact screens. */
+  if (pairing != BT_PAIR_IDLE && pairing != BT_PAIR_FAILED) {
+    bluetooth_pair_view(scan_idle);
+    return;
+  }
+  bool can_scan = scan_idle;
+  nk_layout_row_dynamic(&ui, 28, 1);
+  caption(states[state < sizeof(states) / sizeof(states[0]) ? state : BT_MISSING]);
+  nk_layout_row_dynamic(&ui, 34, 3);
+  if (quiet_button("Find Classic devices", "Put your device in pairing mode first", can_scan) &&
+      usb_bluetooth_scan(BT_SCAN_CLASSIC))
+    le_first = false;
+  if (quiet_button("Scan LE", "Listen for nearby Bluetooth LE advertisements", can_scan) &&
+      usb_bluetooth_scan(BT_SCAN_LE))
+    le_first = true;
+  if (quiet_button("Stop discovery", "Stop Bluetooth discovery",
+                   state == BT_STARTING || state == BT_SCANNING))
+    usb_bluetooth_scan(BT_SCAN_OFF);
+  /* Newly discovered peers take priority over manual address entry. */
+  if (le_first) bluetooth_peer_list(BT_SCAN_LE, false);
+  bluetooth_peer_list(BT_SCAN_CLASSIC, can_scan);
+  if (!le_first) bluetooth_peer_list(BT_SCAN_LE, false);
+  bluetooth_pair_view(scan_idle);
 }
 static void network_view(void) {
   static bool showing_bluetooth;
@@ -2835,7 +2866,9 @@ static void network_view(void) {
     nk_layout_row_dynamic(&ui, 32, 1);
     bool selected = net_usb_ethernet_selected();
     if (nk_button_label(&ui, selected ? "Use PCI Ethernet" : "Use USB Ethernet")) {
-      net_use_usb_ethernet(!selected);
+      int result = net_use_usb_ethernet(!selected);
+      if (result == -16) notify("Disconnect Wi-Fi before switching adapters");
+      else if (result < 0) notify("Ethernet adapter is unavailable");
       update_status();
     }
   }
@@ -4509,7 +4542,7 @@ static void application(unsigned id) {
   nk_set_user_data(&ui, nk_handle_id(id + 1));
   nk_flags flags = NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_SCALABLE |
                    NK_WINDOW_TITLE;
-  if (height >= 600)
+  if (height >= 600 && id != NETWORK)
     flags |= NK_WINDOW_NO_SCROLLBAR;
   bool control_press = false;
   for (unsigned control = 0; control < 3; control++)

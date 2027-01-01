@@ -4,7 +4,7 @@ MEMORY ?= 256
 EXT4_DISK ?= avalanche/build/ext4.img
 comma := ,
 EXT4_DRIVE = $(if $(EXT4_DISK),-drive file=$(EXT4_DISK)$(comma)format=raw$(comma)if=ide)
-.PHONY: all run ext4-image ext4-check test packages package sdk netsurf test-netsurf classicube test-classicube test-performance test-calculator test-network-core test-rge
+.PHONY: all run ext4-image ext4-check test packages package sdk netsurf test-netsurf classicube test-classicube test-performance test-calculator test-network-core test-rge test-wifi test-wifi-qemu test-bluetooth-qemu test-xhci test-bluetooth
 netsurf: all
 	python3 ports/netsurf/build.py
 classicube: all
@@ -44,6 +44,36 @@ test-network-core:
 	avalanche/build/test-ip-fragments
 	$(CC) -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iavalanche/include avalanche/tools/test-ip-stack.c avalanche/src/route.c avalanche/src/ip_fragment.c -o avalanche/build/test-ip-stack
 	avalanche/build/test-ip-stack
+test-xhci:
+	mkdir -p avalanche/build
+	$(CC) -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iavalanche/include avalanche/tools/test-xhci.c -o avalanche/build/test-xhci
+	avalanche/build/test-xhci
+test-wifi:
+	$(MAKE) -C avalanche build/brcm_firmware.o build/bearssl.a
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-usb.c avalanche/src/brcm_usb.c avalanche/build/brcm_firmware.o -o avalanche/build/test-brcm-usb
+	avalanche/build/test-brcm-usb
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-brcm-wifi.c avalanche/src/brcm_wifi.c avalanche/src/wpa2.c avalanche/build/bearssl.a -ffunction-sections -Wl,--gc-sections -no-pie -o avalanche/build/test-brcm-wifi
+	avalanche/build/test-brcm-wifi
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-rndis-wlan.c avalanche/src/rndis_wlan.c avalanche/src/wpa2.c avalanche/build/bearssl.a -no-pie -o avalanche/build/test-rndis-wlan
+	avalanche/build/test-rndis-wlan
+test-wifi-qemu:
+	$(MAKE) -C avalanche iso
+	QEMU=$(QEMU) python3 avalanche/tools/test-wifi-qemu.py
+test-bluetooth-qemu:
+	$(MAKE) -C avalanche magenta
+	QEMU=$(QEMU) python3 avalanche/tools/test-gui.py --bluetooth
+	QEMU=$(QEMU) python3 avalanche/tools/test-gui.py --bluetooth --mediatek
+test-bluetooth:
+	mkdir -p avalanche/build
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-discovery.c avalanche/src/bluetooth_discovery.c -o avalanche/build/test-bluetooth-discovery
+	avalanche/build/test-bluetooth-discovery
+	$(MAKE) -C avalanche build/rtl_bluetooth_firmware.o build/mtk_bluetooth_firmware.o
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-hid.c avalanche/src/bluetooth_hid.c avalanche/src/bluetooth_l2cap.c avalanche/src/bluetooth_audio.c -o avalanche/build/test-bluetooth-hid
+	avalanche/build/test-bluetooth-hid
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-mtk-bluetooth.c avalanche/build/mtk_bluetooth_firmware.o -o avalanche/build/test-mtk-bluetooth
+	avalanche/build/test-mtk-bluetooth
+	$(CC) -O2 -Wall -Wextra -Werror -Iavalanche/include avalanche/tools/test-bluetooth-usb.c avalanche/src/bluetooth_usb.c avalanche/build/rtl_bluetooth_firmware.o -o avalanche/build/test-bluetooth-usb
+	avalanche/build/test-bluetooth-usb
 test-calculator:
 	mkdir -p avalanche/build
 	$(CC) -O2 -Wall -Wextra -Werror -ffunction-sections -fdata-sections -Wl,--gc-sections -Iavalanche/include avalanche/src/calculator.c avalanche/vendor/printf/printf.c avalanche/tools/test-calculator.c -o avalanche/build/test-calculator
@@ -59,6 +89,9 @@ test-performance:
 test:
 	$(MAKE) test-rge
 	$(MAKE) test-network-core
+	$(MAKE) test-xhci
+	$(MAKE) test-wifi
+	$(MAKE) test-bluetooth
 	$(MAKE) test-calculator
 	$(MAKE) test-performance
 	$(MAKE) package

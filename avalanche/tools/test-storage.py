@@ -37,7 +37,7 @@ class Machine:
         command = [args.qemu, '-accel', 'tcg', '-cpu', 'qemu64', '-m', '256',
                    '-display', 'none', '-vga', 'none', '-serial', 'stdio',
                    '-monitor', 'none', '-no-reboot', '-no-shutdown', '-boot', 'd',
-                   '-cdrom', str(ROOT/'Images/magenta.iso'),
+                   '-cdrom', str(getattr(args, 'iso', ROOT/'Images/magenta.iso')),
                    '-drive', f'file={data},format=raw,if=ide',
                    '-drive', f'file={ext4},format=raw,if=ide', '-nic', 'none']
         if args.bios:
@@ -52,6 +52,10 @@ class Machine:
             command+=['-machine','pc,vmport='+('on' if getattr(args,'absolute_pointer',False) else 'off'),
                       '-device',f'VGA,romfile={args.vga_rom}',
                       '-qmp',f'unix:{folder}/qmp.sock,server=on,wait=off']
+        if getattr(args, 'usb_redir', None):
+            command += ['-device', 'qemu-xhci,id=xhci',
+                        '-chardev', f'socket,id=redir,path={args.usb_redir}',
+                        '-device', 'usb-redir,chardev=redir,bus=xhci.0']
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
         self.selector = selectors.DefaultSelector()

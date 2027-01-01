@@ -8,7 +8,9 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 
@@ -30,10 +32,24 @@ for line in subprocess.check_output(['nm','-S',str(storage.ROOT/'avalanche/build
 args=SimpleNamespace(qemu=os.environ.get('QEMU','qemu-system-x86_64'),
                      bios=os.environ.get('QEMU_BIOS'),qemu_data=os.environ.get('QEMU_DATA'),
                      graphics=True,absolute_pointer=True,vga_rom=os.environ.get('QEMU_VGA_ROM','vgabios-stdvga.bin'))
+wireless = listener = peer = None
+if '--bluetooth' in sys.argv:
+    spec = importlib.util.spec_from_file_location('wireless', pathlib.Path(__file__).with_name('test-wifi-qemu.py'))
+    wireless = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wireless)
+    args.iso = storage.ROOT / 'avalanche/build/magenta.iso'
+    args.usb_redir = folder / 'usb'
+    listener = socket.socket(socket.AF_UNIX)
+    listener.bind(str(args.usb_redir))
+    listener.listen()
+    listener.settimeout(15)
 machine=storage.Machine(args,data,extra,folder)
 print(f'GUI artifacts: {folder}',flush=True)
 connection=None
 try:
+    if wireless:
+        peer, _ = listener.accept()
+        threading.Thread(target=wireless.serve, args=(peer,), daemon=True).start()
     storage.report('graphical desktop boot',lambda: machine.until(b'Magenta graphical desktop ready'))
     connection=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM);connection.settimeout(15)
     connection.connect(str(folder/'qmp.sock'));stream=connection.makefile('rwb',buffering=0)
@@ -128,6 +144,48 @@ try:
         raise AssertionError('No rendered control labelled '+text)
     def region(pixels,x,y,w=32,h=32):
         return b''.join(pixels[((y+row)*width+x)*3:((y+row)*width+x+w)*3] for row in range(h))
+    if wireless:
+        def shown(*expected):
+            assert not wireless.errors, wireless.errors
+            return set(expected) <= {item[0] for item in labels()}
+        open_app('ctrl-n', layout['network'])
+        key('ctrl-m', .65)
+        click_label('Bluetooth', last=True)
+        wait(lambda: shown('No compatible USB Bluetooth controller'), 'no controller before hotplug')
+        wireless.device_enabled.set()
+        wait(lambda: shown('Ready'), f'HCI hotplug and {wireless.hci.MODEL} patch', timeout=40)
+        wireless.hci.check()
+        click_label('Scan LE')
+        wait(lambda: shown('Leaf', '-46 dBm'), 'LE advertisement and signal strength')
+        click_label('Stop discovery')
+        wait(lambda: shown('Ready'), 'LE scan stopped')
+        click_label(next(item[0] for item in labels() if item[0].startswith('Find Classic')))
+        wait(lambda: shown('02:22:33:44:55:66', 'Pair', 'Ready'), 'Classic inquiry results')
+        click_label('Pair')
+        wait(lambda: shown('123456', 'Confirm'), 'numeric comparison for discovered peer')
+        click_label('Confirm')
+        wait(lambda: shown('Encrypted connection'), 'controller reports link encryption')
+        click_label('Disconnect')
+        wait(lambda: shown('Pair', 'Ready') and not wireless.hci.encrypted, 'Bluetooth link closed')
+        click_label(next(item[0] for item in labels() if item[0].startswith('Find Classic')))
+        wait(lambda: shown('02:22:33:44:55:77', 'Pair', 'Ready'), 'Classic HID inquiry')
+        click_label('Pair')
+        wait(lambda: shown('004231', 'Cancel') and not shown('Confirm'), 'keyboard passkey display')
+        assert not state(layout['terminal'])['visible']
+        wireless.hci.entered.set()
+        wait(lambda: shown('Encrypted connection') and wireless.hci.sent_shortcut,
+             'encrypted HID Control, SET_PROTOCOL and Interrupt negotiation')
+        wait(lambda: state(layout['terminal'])['visible'], 'Bluetooth keyboard Ctrl+T opens Terminal')
+        machine.until(b'user> ')
+        control(layout['terminal'], 2)
+        wait(lambda: not state(layout['terminal'])['visible'], 'terminal closed')
+        if not state(layout['network'])['visible']:
+            open_app('ctrl-n', layout['network'])
+        if not shown('Disconnect'):
+            click_label('Bluetooth', last=True)
+        click_label('Disconnect')
+        wait(lambda: shown('Pair', 'Ready') and not wireless.hci.encrypted, 'HID disconnect')
+        sys.exit(0)
     pointer_y=height*.55/scale
     move(8,pointer_y);time.sleep(.3)
     move(48,pointer_y);time.sleep(.3)
@@ -260,3 +318,5 @@ try:
 finally:
     if connection: connection.close()
     machine.stop()
+    if peer: peer.close()
+    if listener: listener.close()

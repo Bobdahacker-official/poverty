@@ -1,0 +1,7 @@
+Realtek Bluetooth firmware and configuration binaries from the linux-firmware
+tree at commit 6569e83cfaab540272bc7ae4a28957a00e9f8d1a:
+https://gitlab.com/kernel-firmware/linux-firmware/-/tree/6569e83cfaab540272bc7ae4a28957a00e9f8d1a/rtl_bt
+
+The files are distributed in their original binary form under the accompanying
+LICENCE.rtlwifi-firmware.txt. Linux-firmware WHENCE also records the shared
+configuration aliases used by the USB drivers.
